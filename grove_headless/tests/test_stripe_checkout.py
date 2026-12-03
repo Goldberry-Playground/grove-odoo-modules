@@ -1406,7 +1406,12 @@ class TestStripeCheckout(GroveTaxFixtureMixin, TransactionCase):
     @_in_season
     def test_tax_estimate_non_wv_ship_is_zero(self):
         """A non-WV ship-to: Stripe computes $0 (no nexus outside WV). The endpoint
-        returns the authoritative $0, still flagged enabled."""
+        returns the authoritative $0, still flagged enabled.
+
+        Ship to NY — a non-WV, *non-regulated* green-list state — so the estimate
+        exercises the out-of-state tax path, not the GOL-2132 plant-compliance
+        fail-safe that (correctly) blocks this bare-botanical product into a
+        regulated state like OH before tax is ever computed."""
         grove_main._TAX_ESTIMATE_CACHE.clear()
         self.product.product_tmpl_id.grove_shipping_tier = "potted"
         self._set_stock(self.product, 5)
@@ -1418,7 +1423,7 @@ class TestStripeCheckout(GroveTaxFixtureMixin, TransactionCase):
             ),
             mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
         ):
-            body, error = grove_main._compute_tax_estimate(self._website(), self.env, self._tax_estimate_payload("OH"))
+            body, error = grove_main._compute_tax_estimate(self._website(), self.env, self._tax_estimate_payload("NY"))
         self.assertIsNone(error)
         self.assertTrue(body["enabled"])
         self.assertEqual(body["tax"], 0.0)
