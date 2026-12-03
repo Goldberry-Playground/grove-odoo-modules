@@ -553,8 +553,13 @@ def ensure_agent_user(models, uid, args, companies):
         vals = {}
         if sorted(cur.get("group_ids", [])) != [gid]:
             vals["group_ids"] = [(6, 0, [gid])]
-        if sorted(cur.get("company_ids", [])) != sorted(cids):
-            vals["company_ids"] = [(6, 0, cids)]
+        # Union, never replace: a single-company run (e.g. --company farm) must
+        # ADD the selected companies to the agent user without stripping the one
+        # it did not bootstrap this pass.
+        cur_cids = cur.get("company_ids", [])
+        desired_cids = sorted(set(cur_cids) | set(cids))
+        if sorted(cur_cids) != desired_cids:
+            vals["company_ids"] = [(6, 0, desired_cids)]
         if vals:
             print(f"  UPDATE user {AGENT_LOGIN} (id={cur['id']})")
             write_or_plan(
@@ -568,7 +573,9 @@ def ensure_agent_user(models, uid, args, companies):
         "name": AGENT_NAME,
         "group_ids": [(6, 0, [gid])],
         "company_ids": [(6, 0, cids)],
-        "company_id": companies["farm"],
+        # Default company: the farm when present, else the only selected company
+        # (a single-company run must not KeyError on an absent "farm").
+        "company_id": companies.get("farm") or next(iter(companies.values())),
     }
     print(f"  CREATE user {AGENT_LOGIN} (no password; mint an API key in the UI)")
     write_or_plan(models, uid, args.dry_run, "res.users", "create", [vals], label="agent user create")

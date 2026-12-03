@@ -329,5 +329,63 @@ class TestWvTax(unittest.TestCase):
         self.assertNotIn("create", [meth for m, meth, _ in seen if m == "account.tax"])
 
 
+class TestAgentUser(unittest.TestCase):
+    """ensure_agent_user must survive a single-company run and never strip companies."""
+
+    def _run_ensure(self, companies, existing_user=None, dry_run=False):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args))
+            if model == "ir.model.data":
+                return [{"res_id": 42}]  # agent group installed
+            if model == "res.users" and method == "search_read":
+                return [existing_user] if existing_user else []
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            argv = ["--dry-run"] if dry_run else []
+            mod.ensure_agent_user(object(), 1, mod.parse_args(argv), companies)
+        finally:
+            mod.call = orig
+        return seen
+
+    def _writes(self, seen):
+        return [a for m, meth, a in seen if m == "res.users" and meth in ("create", "write")]
+
+    def test_create_nursery_only_sets_default_company_without_keyerror(self):
+        # Regression: companies["farm"] used to KeyError when farm was not selected.
+        seen = self._run_ensure({"nursery": 3})
+        creates = [a for m, meth, a in seen if m == "res.users" and meth == "create"]
+        self.assertEqual(len(creates), 1)
+        vals = creates[0][0]
+        self.assertEqual(vals["company_id"], 3)
+        self.assertEqual(vals["company_ids"], [(6, 0, [3])])
+
+    def test_create_farm_prefers_farm_as_default_company(self):
+        seen = self._run_ensure({"farm": 1, "nursery": 3})
+        vals = [a for m, meth, a in seen if m == "res.users" and meth == "create"][0][0]
+        self.assertEqual(vals["company_id"], 1)
+
+    def test_farm_only_update_does_not_strip_nursery(self):
+        # Regression: a --company farm run must not rewrite company_ids to [1] and
+        # drop the nursery the agent user already had.
+        existing = {"id": 7, "group_ids": [42], "company_ids": [1, 3], "company_id": 1}
+        seen = self._run_ensure({"farm": 1}, existing_user=existing)
+        writes = [a for m, meth, a in seen if m == "res.users" and meth == "write"]
+        # company_ids already a superset of {1} → no narrowing write at all.
+        for args in writes:
+            vals = args[1]
+            self.assertNotIn("company_ids", vals)
+
+    def test_update_unions_missing_company(self):
+        existing = {"id": 7, "group_ids": [42], "company_ids": [1], "company_id": 1}
+        seen = self._run_ensure({"farm": 1, "nursery": 3}, existing_user=existing)
+        vals = [a for m, meth, a in seen if m == "res.users" and meth == "write"][0][1]
+        self.assertEqual(vals["company_ids"], [(6, 0, [1, 3])])
+
+
 if __name__ == "__main__":
     unittest.main()
