@@ -30,11 +30,22 @@ Before continuing, the dry-run output must show:
 - 7 farm journals in the verification table, including `BNK1`;
 - 0 nursery journals (they are created by the real run);
 - the payment provider 24 (nursery Stripe) currently pointing at the farm bank journal, which the real run repoints to the nursery `STRP` journal once it exists;
-- the 2 posted test moves in the posted-moves list.
+- any posted moves in the posted-moves list: verify each one is confirmed test data before proceeding.
 
 If any of these differ, stop and find out why before the real run. The real run calls `grove_schedule_f_setup` on both companies twice: once before it creates the journals and again after, so the new nursery sale and purchase journals get the 4020 and 6320 defaults.
 
-Run the bootstrap. The reset flags draft and delete the posted test moves whose name or ref matches the pattern. This deletes posted moves and cannot be undone. The pattern is a case-insensitive regular expression matched against the move name or ref across both companies, so anchor it with `^`, for example `^TEST-`. At most 10 matches are allowed. Fill in the pattern:
+**For the production bootstrap, run the setup without any reset flags:**
+
+```bash
+python3 scripts/setup_books.py
+```
+
+The reset flags (`--reset-test-entries` and `--reset-ref-pattern`) delete posted moves permanently and cannot be undone. Only use them when the posted-moves list contains confirmed test data with no real transactions. If the list contains real customer transactions, do not use these flags.
+
+<details>
+<summary>Using reset flags (test environments only)</summary>
+
+The reset flags draft and delete any posted moves whose name or ref matches the pattern. This deletes posted moves and cannot be undone. The pattern is a case-insensitive regular expression matched against the move name or ref across both companies, so anchor it with `^`, for example `^TEST-`. At most 10 matches are allowed. Fill in the pattern:
 
 ```bash
 export RESET_PATTERN=""
@@ -51,6 +62,8 @@ When the matches are exactly the test entries, run it for real:
 ```bash
 python3 scripts/setup_books.py --reset-test-entries --reset-ref-pattern "$RESET_PATTERN"
 ```
+
+</details>
 
 Seed the reconcile models (suggestions only, nothing auto-posts):
 
