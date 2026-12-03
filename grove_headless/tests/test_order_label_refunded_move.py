@@ -6,6 +6,11 @@ touches deposits. DB-backed, so listed in tests/__init__.py AND conftest.py's
 collect_ignore_glob.
 """
 
+import json
+from datetime import date
+from unittest.mock import patch
+
+from odoo import fields
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import TransactionCase, new_test_user, tagged
 
@@ -114,6 +119,42 @@ class TestOrderLabelRefundedMove(GroveTaxFixtureMixin, TransactionCase):
         order.action_grove_label_refunded("Wes")
         self.assertEqual(order.grove_checkout_status, "settled")
 
+    def test_stale_refund_leaves_the_replacement_label_intact(self):
+        # Label A is refunded, a replacement B is bought, then a stale confirm for
+        # A fires. The order is still at label_purchased, so the stage check alone
+        # would clear B; the tracking compare refuses it instead (GOL-3936).
+        order = self._labelled()
+        order.action_grove_label_refunded("Wes")
+        order.action_grove_record_hand_label(UPS_2, actual_cost=7.0)
+        self.assertEqual(order.grove_tracking_numbers, UPS_2)
+        msgs = len(order.message_ids)
+        with self.assertRaises(UserError) as ctx:
+            order.action_grove_label_refunded("Wes", tracking=UPS)
+        self.assertIn("already been replaced", str(ctx.exception))
+        self.assertEqual(order.grove_tracking_numbers, UPS_2)
+        self.assertEqual(order.grove_fulfillment_stage, "label_purchased")
+        self.assertEqual(len(order.message_ids), msgs)
+
+    def test_refund_with_matching_tracking_still_clears_the_label(self):
+        order = self._labelled()
+        self.assertTrue(order.action_grove_label_refunded("Wes", tracking=UPS))
+        self.assertFalse(order.grove_tracking_numbers)
+        self.assertEqual(order.grove_fulfillment_stage, "awaiting_label")
+
+    def test_refund_matches_a_multi_box_label_by_its_first_number(self):
+        # The bridge carries only the first number the card showed; a multi-box order
+        # whose first number still matches is a live confirm and must clear every box.
+        order = self._labelled()
+        order.sudo().write({"grove_tracking_numbers": f"{UPS}\n{UPS_2}"})
+        self.assertTrue(order.action_grove_label_refunded("Wes", tracking=UPS))
+        self.assertFalse(order.grove_tracking_numbers)
+
+    def test_refund_with_a_blank_tracking_skips_the_check(self):
+        # A legacy confirm button carries no number: fall back to the old behaviour.
+        order = self._labelled()
+        self.assertTrue(order.action_grove_label_refunded("Wes", tracking=""))
+        self.assertFalse(order.grove_tracking_numbers)
+
     def test_refunded_order_can_be_labelled_again(self):
         for wave in (None, "fall"):
             order = self._labelled(wave=wave)
@@ -134,6 +175,25 @@ class TestOrderLabelRefundedMove(GroveTaxFixtureMixin, TransactionCase):
         self.assertIn("Wes", self._body(order))
         order.action_grove_move_wave("fall", "Wes")
         self.assertEqual(order.grove_lane, "individual")
+
+    def test_move_to_spring_in_closed_window_warns(self):
+        # Moving into spring after its window has closed must warn (GOL-3937).
+        order = self._order(grove_ship_wave="fall", grove_checkout_status="deposit_paid")
+        override = {"zones": {str(order.grove_usda_zone): {"spring": [[3, 1], [4, 15]]}}}
+        self.env["ir.config_parameter"].sudo().set_param("grove_headless.shipping_calendar", json.dumps(override))
+        with (
+            patch.object(fields.Date, "context_today", return_value=date(2026, 7, 1)),
+            patch.object(type(order), "_grove_post_notice_status", return_value="ok") as notice,
+        ):
+            self.assertTrue(order.action_grove_move_wave("spring", "Wes"))
+        self.assertIn("ship window had closed", self._body(order))
+        notice.assert_called_once()
+
+    def test_move_to_fall_never_warns(self):
+        order = self._order(grove_ship_wave="spring", grove_checkout_status="deposit_paid")
+        with patch.object(type(order), "_grove_warn_window_closed") as warn:
+            order.action_grove_move_wave("fall", "Wes")
+        warn.assert_not_called()
 
     def test_move_to_same_wave_is_a_quiet_no_op(self):
         order = self._order(grove_ship_wave="spring")
