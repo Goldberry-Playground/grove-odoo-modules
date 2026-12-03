@@ -1,6 +1,6 @@
 {
     "name": "Grove Headless API",
-    "version": "19.0.1.115.0",
+    "version": "19.0.1.116.0",
     "category": "Website",
     "summary": "JSON API endpoints for headless storefronts in the Grove ecosystem",
     "description": """
@@ -96,6 +96,7 @@
         "data/settlement_cron.xml",
         "data/order_rollup_cron.xml",
         "data/listing_audit_cron.xml",
+        "data/untaxed_goods_audit_cron.xml",
         "data/carrier_tracking_cron.xml",
         "data/order_ops_cron.xml",
         "data/enrich_job_cron.xml",
