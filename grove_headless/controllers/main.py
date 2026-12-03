@@ -1,3 +1,4 @@
+import collections
 import html
 import json
 import logging
@@ -2083,7 +2084,11 @@ class GroveHeadlessAPI(http.Controller):
                 "state": order.state,
                 "access_token": access_token,
                 "amount_untaxed": order.amount_untaxed,
+                # Pre-payment draft, so tax is always Odoo's estimate here; the
+                # labelled fields (GOL-4144) say so and flip to Stripe's on the
+                # confirmation GET once settlement/write-back records it.
                 "amount_tax": order.amount_tax,
+                **_order_tax_display(order),
                 "amount_total": order.amount_total,
                 "currency": {
                     "id": order.currency_id.id,
@@ -2153,7 +2158,11 @@ class GroveHeadlessAPI(http.Controller):
                 },
                 "lines": lines,
                 "amount_untaxed": order.amount_untaxed,
+                # amount_tax stays for backward compatibility; sales_tax/
+                # tax_is_estimate/tax_source (GOL-4144) carry the Stripe figure once
+                # settlement/write-back records it, else Odoo's labelled estimate.
                 "amount_tax": order.amount_tax,
+                **_order_tax_display(order),
                 "amount_total": order.amount_total,
                 "currency": {
                     "id": order.currency_id.id,
@@ -3022,6 +3031,40 @@ class GroveHeadlessAPI(http.Controller):
                 raise _Unwind(_json_response(discount))
         except _Unwind as u:
             return u.response
+
+    @http.route(
+        "/grove/api/v1/checkout/tax/estimate",
+        type="http",
+        auth="bearer",
+        website=True,
+        methods=["POST"],
+        csrf=False,
+    )
+    def checkout_tax_estimate(self, **_kwargs):
+        """Stripe Tax estimate for the checkout "Sales tax" row (GOL-4144).
+
+        Body = the /orders cart shape (``items`` + ``shipping``/``fulfillment`` +
+        optional ``promo_code``); contact is optional here (the storefront calls
+        this once the shopper has COMPLETED the address or pickup choice, before
+        they reach Stripe). Returns Stripe's destination tax on the cart so the
+        review page can show the real figure instead of Odoo's estimate — cached
+        per (cart, address), and for a deposit order returned as tax due WITH THE
+        BALANCE rather than today. With the per-tenant Stripe Tax flag OFF it
+        returns ``{"enabled": false}`` and calls nothing (byte-identical to today).
+
+        Bearer auth mirrors /orders + /checkout/session: the storefront BFF calls
+        this server-side with its key, so cart + address detail never reaches the
+        public internet unauthenticated.
+        """
+        try:
+            payload = json.loads(request.httprequest.data or "{}")
+        except json.JSONDecodeError:
+            return _json_response({"error": "Invalid JSON body"}, status=400)
+
+        body, error = _compute_tax_estimate(request.website, request.env, payload)
+        if error is not None:
+            return error
+        return _json_response(body)
 
     @http.route(
         "/grove/api/v1/promotions/auto",
@@ -4569,6 +4612,36 @@ def _stripe_tax_enabled(order):
         return False
     val = (os.environ.get(f"GROVE_STRIPE_TAX_{tenant.upper()}") or "").strip().lower()
     return val in ("1", "true", "yes", "on")
+
+
+def _order_tax_display(order):
+    """The sales-tax figure the order summary / confirmation should SHOW (GOL-4144).
+
+    After Stripe Tax has run for the order — the ``checkout.session.completed``
+    write-back on a full charge, or the ship-time settlement on a deposit — the
+    authoritative tax Stripe collected is recorded in ``grove_stripe_tax_amount``
+    and ``grove_stripe_tax_recorded`` is flipped True. We surface THAT figure and
+    mark it final. Before it exists (a draft/pending order, or the flag-OFF path
+    where it is never written) we fall back to Odoo's computed ``amount_tax`` and
+    flag it an ESTIMATE so the page labels it honestly.
+
+    ``grove_stripe_tax_recorded`` — not ``grove_stripe_tax_amount`` being truthy —
+    is the presence signal, because a legitimate out-of-WV charge records an
+    authoritative **$0.00** that must read as final, not as a missing estimate.
+
+    Returns ``{sales_tax, tax_is_estimate, tax_source}``; callers keep emitting the
+    raw ``amount_tax`` key alongside for backward compatibility."""
+    if order.grove_stripe_tax_recorded:
+        return {
+            "sales_tax": round(order.grove_stripe_tax_amount or 0.0, 2),
+            "tax_is_estimate": False,
+            "tax_source": "stripe",
+        }
+    return {
+        "sales_tax": round(order.amount_tax or 0.0, 2),
+        "tax_is_estimate": True,
+        "tax_source": "odoo",
+    }
 
 
 def _format_payment_note(payment_method):
@@ -6290,6 +6363,169 @@ def _settlement_shipping_cost(order):
     return None
 
 
+# ── Checkout tax-estimate endpoint (GOL-4144) ───────────────────────────────
+# A per-process TTL cache keyed by (tenant, cart, address). The storefront calls
+# the estimate once per COMPLETED address/pickup choice (not per keystroke), but a
+# shopper may step back and forward, or two tabs may race; caching the Stripe Tax
+# result for an identical (cart, address) keeps us from re-billing
+# ``/v1/tax/calculations`` for the same question. Best-effort and per-worker (Odoo
+# runs several gevent/prefork workers): a miss just re-asks Stripe, never a wrong
+# number. Bounded + TTL'd so it can't grow unboundedly or serve a stale rate.
+_TAX_ESTIMATE_CACHE = collections.OrderedDict()
+_TAX_ESTIMATE_CACHE_TTL = 15 * 60  # seconds — a quote the shopper is mid-checkout on
+_TAX_ESTIMATE_CACHE_MAX = 256
+
+
+def _tax_estimate_cache_key(tenant, payload):
+    """Hashable identity of a (tenant, cart, address, fulfillment, promo) request.
+
+    Only the inputs that move the tax: the goods (variant_id + quantity, order-
+    independent), the ship-to address, pickup vs ship, and the promo code (it
+    changes the taxable base). Contact details are deliberately excluded — they do
+    not affect destination tax and would fragment the cache per shopper."""
+    items = sorted((int(i.get("variant_id") or 0), int(i.get("quantity") or 0)) for i in (payload.get("items") or []))
+    ship = payload.get("shipping") or {}
+    addr = (
+        (ship.get("street") or "").strip(),
+        (ship.get("street2") or "").strip(),
+        (ship.get("city") or "").strip(),
+        (ship.get("state") or "").strip(),
+        (ship.get("zip") or "").strip(),
+        (ship.get("country") or "").strip(),
+    )
+    fulfillment = (payload.get("fulfillment") or "").strip().lower()
+    promo = (payload.get("promo_code") or "").strip().upper()
+    return (tenant, tuple(items), addr, fulfillment, promo)
+
+
+def _tax_estimate_cache_get(key):
+    entry = _TAX_ESTIMATE_CACHE.get(key)
+    if not entry:
+        return None
+    stamped, value = entry
+    if time.time() - stamped > _TAX_ESTIMATE_CACHE_TTL:
+        _TAX_ESTIMATE_CACHE.pop(key, None)
+        return None
+    _TAX_ESTIMATE_CACHE.move_to_end(key)
+    return value
+
+
+def _tax_estimate_cache_put(key, value):
+    _TAX_ESTIMATE_CACHE[key] = (time.time(), value)
+    _TAX_ESTIMATE_CACHE.move_to_end(key)
+    while len(_TAX_ESTIMATE_CACHE) > _TAX_ESTIMATE_CACHE_MAX:
+        _TAX_ESTIMATE_CACHE.popitem(last=False)
+
+
+def _compute_tax_estimate(website, env, payload):
+    """Core of POST /checkout/tax/estimate (GOL-4144): Stripe's destination tax on
+    a cart + ship-to (or pickup), so the storefront can fill the "Sales tax" row
+    BEFORE the redirect instead of waiting for the Stripe page.
+
+    Request-object-free (takes ``website``/``env``/``payload``) so it is unit-
+    testable exactly like ``_create_draft_order``. Returns ``(body, error)`` — a
+    JSON-ready dict and ``None`` on success, or ``(None, Response)`` to surface.
+
+    We build a draft order inside a rolled-back savepoint (the shopper may not have
+    entered contact details yet, so we graft on a synthetic contact and keep the
+    REAL shipping/fulfillment — only the address drives tax), reuse the settlement
+    building blocks ``_settlement_tax_line_items`` / ``_settlement_shipping_cost``
+    for the exact line/shipping shapes Stripe will tax, and call
+    ``create_tax_calculation`` against ``_stripe_ship_address`` (ship-to for a ship
+    order, the WV farm for pickup). A DEPOSIT order charges a flat deposit today
+    with NO tax, so its whole tax is returned as due WITH THE BALANCE at ship, not
+    due today (GOL-2233/2568).
+
+    Entirely behind ``_stripe_tax_enabled(order)``: with the flag OFF we never call
+    Stripe and return ``{"enabled": False}`` — the checkout still emits its own WV
+    tax line, so the page shows nothing new and the flag-off path is byte-identical
+    to today."""
+    tenant = website.grove_tenant_slug()
+    cache_key = _tax_estimate_cache_key(tenant, payload)
+    cached = _tax_estimate_cache_get(cache_key)
+    if cached is not None:
+        return {**cached, "cached": True}, None
+
+    # Synthetic contact so the estimate works before the shopper fills contact
+    # (phone is a hard checkout requirement that tax does not depend on); the real
+    # shipping/fulfillment is preserved because the ship-to is what Stripe taxes.
+    est_payload = dict(payload)
+    est_payload["contact"] = {"name": "Tax estimate", "email": "tax-estimate@grove.invalid", "phone": "0000000000"}
+    est_payload.pop("billing", None)
+
+    class _Unwind(Exception):
+        def __init__(self, body, error):
+            self.body = body
+            self.error = error
+
+    try:
+        # Roll the whole thing back: _create_draft_order writes a partner + order
+        # rows we never want to persist for a mere estimate.
+        with env.cr.savepoint():
+            order, error = _create_draft_order(website, env, est_payload)
+            if error is not None:
+                raise _Unwind(None, error)
+
+            if not _stripe_tax_enabled(order):
+                raise _Unwind({"enabled": False}, None)
+
+            secret_key = _tenant_secret_key(tenant)
+            if not secret_key:
+                raise _Unwind(None, _json_response({"error": "Checkout is not configured yet"}, status=503))
+
+            tax_line_items = _settlement_tax_line_items(order)
+            tax_shipping_cost = _settlement_shipping_cost(order)
+            is_deposit = _order_takes_deposit(order)
+            if not tax_line_items and not tax_shipping_cost:
+                raise _Unwind(
+                    {
+                        "enabled": True,
+                        "tax": 0.0,
+                        "is_deposit": is_deposit,
+                        "tax_due_today": 0.0,
+                        "tax_due_at_ship": 0.0,
+                        "currency": order.currency_id.name,
+                        "jurisdictions": [],
+                    },
+                    None,
+                )
+
+            try:
+                calc = stripe_gateway.create_tax_calculation(
+                    secret_key,
+                    line_items=tax_line_items,
+                    shipping_cost=tax_shipping_cost,
+                    address=_stripe_ship_address(env, order),
+                )
+            # Best-effort: a gateway/network error must degrade to the checkout's
+            # own figure, not 500.
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("Checkout tax estimate failed for tenant %s: %s", tenant, exc)
+                err = _json_response({"error": "Tax provider error computing estimate"}, status=502)
+                raise _Unwind(None, err) from exc
+
+            tax = round(int(calc.get("tax_amount_exclusive") or 0) / 100.0, 2)
+            body = {
+                "enabled": True,
+                "tax": tax,
+                "is_deposit": is_deposit,
+                # A deposit order takes a flat deposit today with NO tax; the entire
+                # tax rides the ship-time balance. A ships-now order is charged in
+                # full today, tax included.
+                "tax_due_today": 0.0 if is_deposit else tax,
+                "tax_due_at_ship": tax if is_deposit else 0.0,
+                "currency": order.currency_id.name,
+                "jurisdictions": calc.get("tax_breakdown") or [],
+            }
+            raise _Unwind(body, None)
+    except _Unwind as unwound:
+        if unwound.error is not None:
+            return None, unwound.error
+        if unwound.body.get("enabled") and "tax" in unwound.body:
+            _tax_estimate_cache_put(cache_key, unwound.body)
+        return unwound.body, None
+
+
 def _resolve_saved_card(secret_key, order):
     """(customer, payment_method) for the off-session charge.
 
@@ -6662,6 +6898,7 @@ def settle_order_at_ship(env, order):
             {
                 "grove_stripe_tax_amount": round(stripe_tax_cents / 100.0, 2),
                 "grove_stripe_tax_jurisdictions": json.dumps(tax_calc.get("tax_breakdown") or []),
+                "grove_stripe_tax_recorded": True,
             }
         )
         balance = round((base_cents + stripe_tax_cents) / 100.0 - (order.grove_amount_charged_today or 0.0), 2)
@@ -6847,7 +7084,7 @@ def _writeback_stripe_tax(env, order, session):
     if amount_tax_cents is None:
         return
     stripe_tax = round(int(amount_tax_cents) / 100.0, 2)
-    vals = {"grove_stripe_tax_amount": stripe_tax}
+    vals = {"grove_stripe_tax_amount": stripe_tax, "grove_stripe_tax_recorded": True}
     breakdown = (details.get("breakdown") or {}).get("taxes")
     if breakdown:
         vals["grove_stripe_tax_jurisdictions"] = json.dumps(breakdown)
