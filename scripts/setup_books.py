@@ -22,9 +22,13 @@ Order of operations:
 
 Every write goes through write_or_plan(); --dry-run prints the plan and only reads.
 
+Pass --company farm|nursery to bootstrap a single company (default: all). The farm can
+bootstrap on its own before the nursery is detached from its parent: --company farm skips
+the nursery preflight (chart + branch checks) and every nursery-only step.
+
 Usage:
     ODOO_URL=... ODOO_DB=... ODOO_USER=... ODOO_PASSWORD=... \\
-        python3 setup_books.py [--dry-run] \\
+        python3 setup_books.py [--dry-run] [--company {farm,nursery,all}] \\
         [--reset-test-entries --reset-ref-pattern REGEX]
 """
 
@@ -52,6 +56,9 @@ DEFAULT_EXPENSE_CODE = "6320"
 MERCH_INCOME_CODE = "4010"
 PLANT_WORDS = ("seed", "plant", "tree")
 MERCH_WORDS = ("merch", "shirt", "sticker", "pot")
+
+WV_TAX_NAME = "WV Sales Tax 6%"
+WV_TAX_AMOUNT = 6.0
 
 _JOURNAL_SPECS = {
     "farm": [
@@ -204,9 +211,11 @@ def account_by_code(models, uid, company_id, code):
 
 
 # --------------------------------------------------------------------- steps
-def resolve_companies(models, uid) -> dict:
+def resolve_companies(models, uid, company_filter=None) -> dict:
     out = {}
-    for key, name in COMPANY_NAMES.items():
+    keys = [company_filter] if company_filter and company_filter != "all" else list(COMPANY_NAMES.keys())
+    for key in keys:
+        name = COMPANY_NAMES[key]
         cid = find_one(models, uid, "res.company", [("name", "=", name)])
         if not cid:
             fail(f"Company not found: {name}")
@@ -223,6 +232,9 @@ def preflight_companies(models, uid, companies):
     for key, cid in companies.items():
         row = by_id.get(cid, {})
         print(f"  {key}: chart_template={row.get('chart_template')!r} parent_id={row.get('parent_id')!r}")
+    if "nursery" not in companies:
+        print("  SKIP nursery preflight (--company farm)")
+        return
     nursery = by_id.get(companies["nursery"], {})
     if not nursery.get("chart_template"):
         fail(
@@ -308,7 +320,7 @@ def ensure_shared_bank_flag(models, uid, args, farm_id):
 
 
 def run_schedule_f_setup(models, uid, args, companies, when=""):
-    for key in ("farm", "nursery"):
+    for key in companies.keys():
         cid = companies[key]
         print(f"  grove_schedule_f_setup on {key} (id={cid}){when}")
         result = write_or_plan(
@@ -475,6 +487,43 @@ def repoint_providers(models, uid, args, nursery_id, nursery_journals):
         )
 
 
+def ensure_wv_tax(models, uid, args, company_id):
+    """Create the WV 6% sales tax for a company if absent.
+
+    The farm's WV tax lives on company 1; once the nursery is detached into its own
+    company it needs its own sales tax. Idempotent by (name, type_tax_use, company).
+    Assumes grove_schedule_f_setup has already run so the chart of accounts exists.
+    """
+    existing = find_one(
+        models,
+        uid,
+        "account.tax",
+        [("name", "=", WV_TAX_NAME), ("type_tax_use", "=", "sale"), ("company_id", "=", company_id)],
+        context=ctx(company_id, active_test=False),
+    )
+    if existing:
+        print(f"  SKIP tax {WV_TAX_NAME!r} - exists (id={existing})")
+        return
+    vals = {
+        "name": WV_TAX_NAME,
+        "type_tax_use": "sale",
+        "amount_type": "percent",
+        "amount": WV_TAX_AMOUNT,
+        "company_id": company_id,
+    }
+    print(f"  CREATE tax {WV_TAX_NAME!r} ({WV_TAX_AMOUNT}% sale) for company {company_id}")
+    write_or_plan(
+        models,
+        uid,
+        args.dry_run,
+        "account.tax",
+        "create",
+        [vals],
+        {"context": ctx(company_id)},
+        f"tax {WV_TAX_NAME}",
+    )
+
+
 def ensure_agent_user(models, uid, args, companies):
     gids = call(
         models,
@@ -490,7 +539,7 @@ def ensure_agent_user(models, uid, args, companies):
             return
         fail(f"Group {AGENT_GROUP_MODULE}.{AGENT_GROUP_NAME} not found (module installed?)")
     gid = gids[0]["res_id"]
-    cids = [companies["farm"], companies["nursery"]]
+    cids = [cid for cid in [companies.get("farm"), companies.get("nursery")] if cid]
     existing = call(
         models,
         uid,
@@ -504,8 +553,13 @@ def ensure_agent_user(models, uid, args, companies):
         vals = {}
         if sorted(cur.get("group_ids", [])) != [gid]:
             vals["group_ids"] = [(6, 0, [gid])]
-        if sorted(cur.get("company_ids", [])) != sorted(cids):
-            vals["company_ids"] = [(6, 0, cids)]
+        # Union, never replace: a single-company run (e.g. --company farm) must
+        # ADD the selected companies to the agent user without stripping the one
+        # it did not bootstrap this pass.
+        cur_cids = cur.get("company_ids", [])
+        desired_cids = sorted(set(cur_cids) | set(cids))
+        if sorted(cur_cids) != desired_cids:
+            vals["company_ids"] = [(6, 0, desired_cids)]
         if vals:
             print(f"  UPDATE user {AGENT_LOGIN} (id={cur['id']})")
             write_or_plan(
@@ -519,7 +573,9 @@ def ensure_agent_user(models, uid, args, companies):
         "name": AGENT_NAME,
         "group_ids": [(6, 0, [gid])],
         "company_ids": [(6, 0, cids)],
-        "company_id": companies["farm"],
+        # Default company: the farm when present, else the only selected company
+        # (a single-company run must not KeyError on an absent "farm").
+        "company_id": companies.get("farm") or next(iter(companies.values())),
     }
     print(f"  CREATE user {AGENT_LOGIN} (no password; mint an API key in the UI)")
     write_or_plan(models, uid, args.dry_run, "res.users", "create", [vals], label="agent user create")
@@ -565,6 +621,12 @@ def parse_args(argv=None):
     p.add_argument("--dry-run", action="store_true", help="print the plan; perform no writes")
     p.add_argument("--reset-test-entries", action="store_true", help="draft + delete posted moves matching the pattern")
     p.add_argument("--reset-ref-pattern", default=None, help="regex matched against move name or ref")
+    p.add_argument(
+        "--company",
+        choices=["farm", "nursery", "all"],
+        default="all",
+        help="run bootstrap for a single company only (default: all)",
+    )
     return p.parse_args(argv)
 
 
@@ -574,24 +636,28 @@ def run(models, uid, args):
     dry = args.dry_run
     if dry:
         print(f"*** DRY RUN {READ_ONLY_HINT} ***")
-    companies = resolve_companies(models, uid)
+    companies = resolve_companies(models, uid, args.company if args.company != "all" else None)
     preflight_companies(models, uid, companies)
     reset_test_entries(models, uid, args, companies)
-    print("\n== Shared bank flag ==")
-    ensure_shared_bank_flag(models, uid, args, companies["farm"])
+    if "farm" in companies:
+        print("\n== Shared bank flag ==")
+        ensure_shared_bank_flag(models, uid, args, companies["farm"])
     print("\n== grove_schedule_f_setup ==")
     run_schedule_f_setup(models, uid, args, companies)
     journals = {}
-    for key in ("farm", "nursery"):
+    for key in companies:
         print(f"\n== Journals ({key}) ==")
         journals[key] = ensure_journals(models, uid, args, key, companies[key])
     print("\n== grove_schedule_f_setup again (defaults for the new journals) ==")
     run_schedule_f_setup(models, uid, args, companies, when=" after journals")
-    for key in ("farm", "nursery"):
+    for key in companies:
         print(f"\n== Category defaults ({key}) ==")
         set_category_defaults(models, uid, args, key, companies[key])
-    print("\n== Payment providers ==")
-    repoint_providers(models, uid, args, companies["nursery"], journals["nursery"])
+    if "nursery" in companies:
+        print("\n== Payment providers ==")
+        repoint_providers(models, uid, args, companies["nursery"], journals["nursery"])
+        print("\n== WV sales tax (nursery) ==")
+        ensure_wv_tax(models, uid, args, companies["nursery"])
     print("\n== Grove Agents user ==")
     ensure_agent_user(models, uid, args, companies)
     print("\n(review_threshold left unchanged)")
