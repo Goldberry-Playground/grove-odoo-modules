@@ -1321,6 +1321,225 @@ class TestStripeCheckout(GroveTaxFixtureMixin, TransactionCase):
         self.assertTrue(order)
         apply_ship.assert_called_once()
 
+    # ── checkout tax-estimate endpoint (GOL-4144) ─────────────────────────
+
+    def _tax_estimate_payload(self, state, **extra):
+        """A cart payload with NO contact: the estimate synthesizes one, because
+        the storefront calls this once the shopper has chosen an address/pickup
+        but may not have filled contact/phone yet."""
+        payload = {
+            "items": [{"variant_id": self.product.id, "quantity": 1}],
+            "shipping": {"street": "1 Rd", "city": "Town", "state": state, "zip": "10001"},
+        }
+        payload.update(extra)
+        return payload
+
+    @staticmethod
+    def _fake_estimate_calc(tax_cents, captured=None, jurisdiction="West Virginia"):
+        """Patch create_tax_calculation to a deterministic calc, capturing kwargs."""
+
+        def fake_calc(secret_key, **kwargs):
+            if captured is not None:
+                captured.update(kwargs)
+            return {
+                "id": "taxcalc_est",
+                "tax_amount_exclusive": tax_cents,
+                "tax_breakdown": [{"jurisdiction": {"display_name": jurisdiction}, "amount": tax_cents}],
+            }
+
+        return fake_calc
+
+    @_in_season
+    def test_tax_estimate_wv_ship_returns_stripe_tax_due_today(self):
+        """WV ship-to, ships-now (potted in stock): the endpoint returns Stripe's
+        tax, due TODAY, taxed against the shopper's WV ship-to — and persists no
+        draft order (the savepoint rolls back)."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self.product.product_tmpl_id.grove_shipping_tier = "potted"
+        self._set_stock(self.product, 5)
+        captured = {}
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True),
+            mock.patch.object(grove_main, "_apply_shipping_line", return_value=16.0),
+            mock.patch.object(
+                stripe_gateway, "create_tax_calculation", side_effect=self._fake_estimate_calc(150, captured)
+            ),
+            mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
+        ):
+            body, error = grove_main._compute_tax_estimate(self._website(), self.env, self._tax_estimate_payload("WV"))
+        self.assertIsNone(error)
+        self.assertTrue(body["enabled"])
+        self.assertEqual(body["tax"], 1.50)
+        self.assertFalse(body["is_deposit"])
+        self.assertEqual(body["tax_due_today"], 1.50)
+        self.assertEqual(body["tax_due_at_ship"], 0.0)
+        self.assertEqual(captured["address"]["state"], "WV")
+        self.assertFalse(
+            self.env["sale.order"].search([("partner_id.email", "=", "tax-estimate@grove.invalid")]),
+            "the estimate must not persist a draft order",
+        )
+
+    @_in_season
+    def test_tax_estimate_wv_pickup_taxes_against_the_farm(self):
+        """WV pickup: no ship-to is collected, so Stripe Tax must be asked against
+        the WV farm (the transfer happens there), not the empty payload address."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self.product.product_tmpl_id.grove_shipping_tier = "potted"
+        self._set_stock(self.product, 5)
+        captured = {}
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True),
+            mock.patch.object(
+                stripe_gateway, "create_tax_calculation", side_effect=self._fake_estimate_calc(150, captured)
+            ),
+            mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
+        ):
+            body, error = grove_main._compute_tax_estimate(
+                self._website(), self.env, self._tax_estimate_payload("OH", fulfillment="pickup")
+            )
+        self.assertIsNone(error)
+        self.assertEqual(body["tax"], 1.50)
+        self.assertFalse(body["is_deposit"])
+        self.assertEqual(body["tax_due_today"], 1.50)
+        self.assertEqual(captured["address"]["state"], "WV", "pickup must tax to the WV farm, not the OH payload")
+
+    @_in_season
+    def test_tax_estimate_non_wv_ship_is_zero(self):
+        """A non-WV ship-to: Stripe computes $0 (no nexus outside WV). The endpoint
+        returns the authoritative $0, still flagged enabled.
+
+        Ship to NY — a non-WV, *non-regulated* green-list state — so the estimate
+        exercises the out-of-state tax path, not the GOL-2132 plant-compliance
+        fail-safe that (correctly) blocks this bare-botanical product into a
+        regulated state like OH before tax is ever computed."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self.product.product_tmpl_id.grove_shipping_tier = "potted"
+        self._set_stock(self.product, 5)
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True),
+            mock.patch.object(grove_main, "_apply_shipping_line", return_value=16.0),
+            mock.patch.object(
+                stripe_gateway, "create_tax_calculation", side_effect=self._fake_estimate_calc(0, jurisdiction="")
+            ),
+            mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
+        ):
+            body, error = grove_main._compute_tax_estimate(self._website(), self.env, self._tax_estimate_payload("NY"))
+        self.assertIsNone(error)
+        self.assertTrue(body["enabled"])
+        self.assertEqual(body["tax"], 0.0)
+        self.assertEqual(body["tax_due_today"], 0.0)
+
+    def test_tax_estimate_deposit_order_defers_tax_to_balance(self):
+        """A deposit order (sold-out bareroot) charges a flat deposit today with NO
+        tax; the whole tax is returned as due WITH THE BALANCE at ship, not today."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self._make_bareroot()
+        self._set_stock(self.product, 0)  # sold out → deposit trigger fires any date
+        captured = {}
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True),
+            mock.patch.object(
+                stripe_gateway, "create_tax_calculation", side_effect=self._fake_estimate_calc(390, captured)
+            ),
+            mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
+        ):
+            body, error = grove_main._compute_tax_estimate(
+                self._website(), self.env, self._tax_estimate_payload("WV", fulfillment="pickup")
+            )
+        self.assertIsNone(error)
+        self.assertTrue(body["is_deposit"])
+        self.assertEqual(body["tax"], 3.90)
+        self.assertEqual(body["tax_due_today"], 0.0, "a deposit takes no tax today")
+        self.assertEqual(body["tax_due_at_ship"], 3.90, "the tax rides the ship-time balance")
+
+    @_in_season
+    def test_tax_estimate_flag_off_calls_nothing(self):
+        """Flag OFF is byte-identical to today: the endpoint returns
+        {"enabled": false} and never calls Stripe (the checkout still emits its own
+        WV tax line)."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self.product.product_tmpl_id.grove_shipping_tier = "potted"
+        self._set_stock(self.product, 5)
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=False),
+            mock.patch.object(grove_main, "_apply_shipping_line", return_value=16.0),
+            mock.patch.object(stripe_gateway, "create_tax_calculation") as calc,
+        ):
+            body, error = grove_main._compute_tax_estimate(self._website(), self.env, self._tax_estimate_payload("WV"))
+        self.assertIsNone(error)
+        self.assertEqual(body, {"enabled": False})
+        calc.assert_not_called()
+
+    @_in_season
+    def test_tax_estimate_caches_per_cart_and_address(self):
+        """Two identical (cart, address) estimates hit Stripe once; the second is
+        served from cache (and flagged cached)."""
+        grove_main._TAX_ESTIMATE_CACHE.clear()
+        self.product.product_tmpl_id.grove_shipping_tier = "potted"
+        self._set_stock(self.product, 5)
+        calc = mock.Mock(side_effect=self._fake_estimate_calc(150))
+        payload = self._tax_estimate_payload("WV")
+        with (
+            mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True),
+            mock.patch.object(grove_main, "_apply_shipping_line", return_value=16.0),
+            mock.patch.object(stripe_gateway, "create_tax_calculation", calc),
+            mock.patch.dict("os.environ", {"stripe_test_secret_key": "sk_test"}, clear=False),
+        ):
+            first, _ = grove_main._compute_tax_estimate(self._website(), self.env, payload)
+            second, _ = grove_main._compute_tax_estimate(self._website(), self.env, payload)
+        self.assertEqual(calc.call_count, 1, "an identical cart+address must not re-bill Stripe")
+        self.assertEqual(first["tax"], 1.50)
+        self.assertEqual(second["tax"], 1.50)
+        self.assertNotIn("cached", first)
+        self.assertTrue(second.get("cached"))
+
+    # ── order-summary tax display: Stripe figure vs. estimate (GOL-4144) ──
+
+    def test_order_tax_display_labels_odoo_estimate_before_settlement(self):
+        """Pre-settlement (nothing recorded) the summary shows Odoo's amount_tax
+        and flags it an ESTIMATE."""
+        self._seed_wv_tax()
+        order = self._make_order(qty=1)
+        self.assertFalse(order.grove_stripe_tax_recorded)
+        display = grove_main._order_tax_display(order)
+        self.assertTrue(display["tax_is_estimate"])
+        self.assertEqual(display["tax_source"], "odoo")
+        self.assertEqual(display["sales_tax"], round(order.amount_tax, 2))
+
+    def test_order_tax_display_uses_stripe_figure_after_settlement(self):
+        """Once Stripe Tax is recorded, the summary shows THAT figure as final."""
+        order = self._make_order(qty=1)
+        order.write({"grove_stripe_tax_amount": 3.54, "grove_stripe_tax_recorded": True})
+        display = grove_main._order_tax_display(order)
+        self.assertFalse(display["tax_is_estimate"])
+        self.assertEqual(display["tax_source"], "stripe")
+        self.assertEqual(display["sales_tax"], 3.54)
+
+    def test_order_tax_display_zero_out_of_wv_is_final_not_estimate(self):
+        """A recorded $0 (out-of-WV charge) is authoritative, NOT a missing
+        estimate — the presence flag, not the amount, decides."""
+        order = self._make_order(qty=1)
+        order.write({"grove_stripe_tax_amount": 0.0, "grove_stripe_tax_recorded": True})
+        display = grove_main._order_tax_display(order)
+        self.assertFalse(display["tax_is_estimate"])
+        self.assertEqual(display["sales_tax"], 0.0)
+
+    def test_stripe_tax_writeback_sets_recorded_flag(self):
+        """GOL-4144: the full-charge write-back flips grove_stripe_tax_recorded so
+        the summary switches to Stripe's figure."""
+        self._set_stock(self.product, 5)
+        order = self._make_order(qty=1)
+        order.grove_stripe_session_id = "cs_rec"
+        session = {
+            "id": "cs_rec",
+            "payment_intent": "pi_rec",
+            "total_details": {"amount_tax": 0, "breakdown": {"taxes": []}},
+        }
+        with mock.patch.object(grove_main, "_stripe_tax_enabled", return_value=True):
+            grove_main._handle_session_completed(self.env, session)
+        self.assertTrue(order.grove_stripe_tax_recorded)
+        self.assertEqual(order.grove_stripe_tax_amount, 0.0)
+
     # ── oversell detection ───────────────────────────────────────────────
 
     def test_oversold_excludes_recorded_preorder(self):

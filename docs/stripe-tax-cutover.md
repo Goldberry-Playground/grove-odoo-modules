@@ -65,3 +65,76 @@ Assert the customer invoice total equals the Stripe charge in both cases.
 With `GROVE_STRIPE_TAX_NURSERY` unset, repeat the WV checkout: the Odoo
 "Sales tax (WV)" line is present on the charge and no Stripe write-back occurs
 — proving the flag-off path falls back to the Odoo computation.
+
+## Checkout tax-estimate endpoint (GOL-4144, item 1)
+
+`POST /grove/api/v1/checkout/tax/estimate` (bearer) lets the storefront fill the
+"Sales tax" row **before** the Stripe redirect, instead of only learning the
+figure on the hosted Stripe page. It takes the `/orders` cart shape (`items` +
+`shipping`/`fulfillment` + optional `promo_code`; contact is optional — the
+endpoint synthesizes one, since the shopper may not have filled it yet) and
+returns Stripe's destination tax.
+
+- It builds a draft order inside a **rolled-back savepoint** (nothing persists),
+  reuses the settlement building blocks `_settlement_tax_line_items` /
+  `_settlement_shipping_cost` for the exact line/shipping shapes, and calls
+  `stripe_gateway.create_tax_calculation` against `_stripe_ship_address` — the
+  shopper's ship-to for a ship order, the **WV farm** for pickup.
+- **Deposit orders** take a flat deposit today with **no** tax, so the estimate
+  returns the whole tax as `tax_due_at_ship` (not `tax_due_today`) — it rides the
+  ship-time balance, matching the GOL-2233/2568 settlement.
+- **Caching:** the result is cached per `(tenant, cart, address, fulfillment,
+  promo)` for 15 min (per-worker, bounded). The storefront should call it once
+  per **completed** address/pickup choice (not per keystroke); the cache absorbs
+  back/forward and tab races so an identical request never re-bills
+  `/v1/tax/calculations`.
+- **Flag OFF is byte-identical:** the endpoint returns `{"enabled": false}` and
+  calls nothing — the checkout still emits its own WV tax line.
+
+Response (flag ON): `{enabled, tax, is_deposit, tax_due_today, tax_due_at_ship,
+currency, jurisdictions, cached?}`.
+
+## What the order summary / confirmation / invoice show (GOL-4144, item 2)
+
+After Stripe Tax runs, the authoritative tax it collected is stored on the sale
+order as `grove_stripe_tax_amount`, written at two seams and now also flipping
+`grove_stripe_tax_recorded = True`:
+
+- **full charge** — `_writeback_stripe_tax` on `checkout.session.completed`
+  (Stripe's `total_details.amount_tax`);
+- **deposit** — the ship-time settlement's `/v1/tax/calculations`
+  (`tax_amount_exclusive`).
+
+`grove_stripe_tax_recorded` (not the amount being truthy) is the presence signal,
+because a legitimate out-of-WV charge records an authoritative **$0.00** that must
+read as final rather than as a missing estimate.
+
+**Order summary (the headless confirmation JSON — `GET /orders/<id>` and the
+`POST /orders` response).** These now emit, alongside the raw `amount_tax` kept
+for backward compatibility, a labelled block from `_order_tax_display(order)`:
+
+| State | `sales_tax` | `tax_is_estimate` | `tax_source` |
+|-------|-------------|-------------------|--------------|
+| draft / pending, or flag OFF (nothing recorded) | Odoo `amount_tax` | `true` | `odoo` |
+| after write-back / settlement | `grove_stripe_tax_amount` | `false` | `stripe` |
+
+So the confirmation page shows Stripe's figure once it exists and labels Odoo's
+as an **estimate** until then. (Frontend wiring of `tax_is_estimate` is Iris's;
+the fields are additive, so existing consumers of `amount_tax` are unaffected.)
+
+**Confirmation email & PDF invoice.** Both render the Odoo document's own tax:
+the confirmation email uses the stock `sale.mail_template_sale_confirmation` (sent
+once at payment, reading the sale order's `amount_tax`), and grove_headless
+generates **no** customer invoice itself — a back-office `account.move` inherits
+the sale order's line taxes. In Grove's model (WV-registered, $0 out of state)
+Odoo's `amount_tax` already **equals** Stripe's by construction, and
+`_writeback_stripe_tax` surfaces any divergence beyond a cent for manual
+reconciliation rather than silently rewriting line taxes in the webhook hot path.
+So these documents already show the Stripe figure in every normal case.
+
+Swapping the stored `grove_stripe_tax_amount` directly into the **rendered PDF
+invoice tax line** (a legal/compliance document) would mean overriding
+`account.move` taxes or the invoice report — a larger, money-path change that is
+**deferred** pending the parent GOL-4143 open questions (WV-municipal display and
+the consult no-tax confirmation, both `ask_user` to Josh). Until then the invoice
+rides Odoo's reconciled `amount_tax`, which equals the Stripe charge.

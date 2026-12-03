@@ -268,6 +268,13 @@ class SaleOrder(models.Model):
     # registers) for filing/audit.
     grove_stripe_tax_amount = fields.Monetary(readonly=True, copy=False)
     grove_stripe_tax_jurisdictions = fields.Text(readonly=True, copy=False)
+    # Presence flag for grove_stripe_tax_amount (GOL-4144): True once Stripe Tax has
+    # recorded the authoritative tax for this order — the checkout write-back on a
+    # full charge, or the ship-time settlement on a deposit. Needed because a
+    # legitimate out-of-WV charge records an authoritative $0.00, indistinguishable
+    # from the Monetary default; the order summary keys "show Stripe's figure vs.
+    # label Odoo's as an estimate" off THIS, not off the amount being truthy.
+    grove_stripe_tax_recorded = fields.Boolean(readonly=True, copy=False, default=False)
 
     # Order-level seed harvest year (GOL-3257), stored so the back-office saved
     # filters can group seed reservations by harvest year. A seed cart holds one
