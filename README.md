@@ -55,13 +55,13 @@ Each React website sends an `X-Grove-Tenant` header. The `grove_headless` module
 
 | Module | Version | Purpose | Status |
 |--------|---------|---------|--------|
-| `grove_headless` | 19.0.1.109.0 | REST API + multi-tenant routing + nursery potting-batch workflow + shipping zone engine | Active |
+| `grove_headless` | 19.0.1.115.0 | REST API + multi-tenant routing + nursery potting-batch workflow + shipping zone engine | Active |
 | `grove_support` | 19.0.1.2.0 | Livechat glue: partner match, `crm.lead` per chat, recent-orders internal note, Discord ping (GOL-2022) | Active |
-| `grove_calendar` | 19.0.1.2.0 | Public `calendar.event` to Discord: weekly "Coming up" webhook digest, Monday 12:00 UTC, plus native Discord scheduled events (`models/calendar_discord.py`) and the public `GET /grove/api/v1/events` feed (GOL-3830) | Active |
+| `grove_calendar` | 19.0.1.4.0 | Public `calendar.event` to Discord: weekly "Coming up" webhook digest, Monday 12:00 UTC, plus native Discord scheduled events (`models/calendar_discord.py`) and the public `GET /grove/api/v1/events` feed (GOL-3830) | Active |
 | `grove_schedule_f` | 19.0.1.0.0 | Schedule F books for the farm and nursery (see `grove_schedule_f/README.md`). Depends on the OCA addons `account_reconcile_oca` and `account_statement_import_sheet_file`, which must be on the Odoo addons path | Active |
 | `web_dark_mode` | 19.0.1.0.0 | Vendored OCA `web_dark_mode`: dark mode for the Odoo backend (AGPL-3) | Vendored |
 
-Versions are the `version` key in each module's `__manifest__.py` on `main`. Production runs a pinned commit, not `main`: as of 2026-11-18 that is tag `prod-pin-2026-11-18-v19.0.1.106.2` (`grove_headless` 19.0.1.106.2). The live pin is `custom_modules_ref` in odoocker `infra/terraform/environments/production/variables.tf`.
+Versions are the `version` key in each module's `__manifest__.py` on `main`. Production runs a pinned commit, not `main`: as of 2026-12-02 (Train #6) that is commit `5948f959` (`grove_headless` 19.0.1.115.0), which was also the head of `main` on that day, so it carries no `prod-pin-*` tag. The live pin is `custom_modules_ref` in odoocker `infra/terraform/environments/production/variables.tf`.
 
 ### grove_headless
 
@@ -69,7 +69,7 @@ Versions are the `version` key in each module's `__manifest__.py` on `main`. Pro
 
 **What it does:**
 
-- Exposes the JSON API under `/grove/api/v1/` (41 routes in `grove_headless` plus `GET /events` from `grove_calendar` at the 2026-11-18 prod pin; see the [route index](#route-index)). The Shippo tracking webhook was removed (GOL-2302); see "Shipping Webhook — REMOVED" below
+- Exposes the JSON API under `/grove/api/v1/` (54 routes in `grove_headless` plus `GET /events` from `grove_calendar` at the 2026-12-02 prod pin; see the [route index](#route-index)). The Shippo tracking webhook was removed (GOL-2302); see "Shipping Webhook — REMOVED" below
 - Implements a 5-zone, per-box shipping rate engine (Box Engine v2) over 32 green destinations (31 states plus DC); rates live in `data/shipping_rates.json` as one row per zone and carton (`p24x10x4`, `p24x10x6`), shared by both tiers, and are maintained by the rate-checker (manual dispatch, see `scripts/rate_check/`). Each rate is the Pirate Ship least-cost ground label cost plus the flat $2.50 handling
 - Adds `grove_shipping_tier` (selection: bareroot/potted) to `product.template`; order creation packs the cart into boxes and charges the sum of the packed-box zone rates via `compute_order_shipping`; fail-safe: no rate → no shipping line (never a guessed charge)
 - ZIP→USDA-zone lookup via vendored PHZM 2023 matrix (`data/zip_usda_zone.csv`) drives wave-schedule and freeze-window calendar logic in `models/shipping_calendar.py`
@@ -183,7 +183,7 @@ All endpoints return JSON. Tenant context is set via the `X-Grove-Tenant` header
 
 ### Route index
 
-Every route registered at the 2026-11-18 prod pin (`32321e4d`, `controllers/*.py`). Only the first eight are documented in detail below; for the rest the controller docstring is the reference.
+Every route registered at the 2026-12-02 prod pin (`5948f959`, `controllers/*.py`). Only the first eight are documented in detail below; for the rest the controller docstring is the reference.
 
 | Method | Path (under `/grove/api/v1`) | Auth |
 |--------|------------------------------|------|
@@ -206,7 +206,7 @@ Every route registered at the 2026-11-18 prod pin (`32321e4d`, `controllers/*.py
 | POST | `/planner/signal`, `/planner/suggest`, `/planner/save`, `/planner/propose`, `/planner/dispute` | public |
 | GET | `/events` (`grove_calendar`) | public |
 
-On `main` only (not on prod until Train #6): the nine `/consult/*` routes (`/consult/lead`, `/consult/lead/<id>`, `/consult/lead/<id>/plan`, `/consult/lead/<id>/plan/<version>/section/<key>`, `/consult/lead/<id>/stage`, `/consult/modules`, `/consult/pipeline`, `/consult/practices`, `/consult/travel`).
+On prod since Train #6 (2026-12-02), all bearer: the thirteen `/consult/*` routes. GET `/consult/pipeline`, `/consult/lead/<id>`, `/consult/lead/<id>/plans`, `/consult/modules`, `/consult/practices`, `/consult/steps`, `/consult/travel`; POST `/consult/lead`, `/consult/lead/<id>/stage`, `/consult/lead/<id>/plan`, `/consult/lead/<id>/plan/<version>/section/<key>`, `/consult/lead/<id>/plan/<version>/approve`, `/consult/lead/<id>/walk`.
 
 ### Health Check
 

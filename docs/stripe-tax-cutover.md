@@ -5,6 +5,11 @@ tax line to **Stripe Tax** (`automatic_tax` on the Checkout Session). The
 behaviour is governed per tenant by an environment flag so the cutover and its
 rollback are a single, reversible switch.
 
+**State, 2026-12-03:** `GROVE_STRIPE_TAX_NURSERY=1` on prod since the Train #6
+promote (2026-12-03 00:41Z, read from the odoo process env). `GOLDBERRY` and
+`GGG` are off. The flag is **not yet proven on a real prod charge**, see
+"Proving it on prod" below.
+
 ## The flag
 
 ```
@@ -30,16 +35,27 @@ for byte:
 
 ## Cutover (promote — a separate named step)
 
-1. Merge #284 to `main` (rides Train #2, promote Wed 10-07, manifest GOL-2584).
+1. Merge #284 to `main` (done: it rode Train #2 with the flag off, manifest
+   GOL-2584).
 2. Confirm Stripe **test-mode** WV registration is mirrored before the QA gate
    (issue step 7 / spec §F) — Stripe Tax has independent settings per mode.
-3. Set `GROVE_STRIPE_TAX_NURSERY=1` in the tenant's Odoo environment (compose
-   `environment:` in odoocker; Odoo only reads `os.environ` from there).
-4. Restart Odoo so the new env is live.
+3. Flip the flag with the odoocker promote script, which writes the droplet's
+   `/etc/grove/.env`, checks the compose `environment:` passthrough (Odoo only
+   reads `os.environ` from there) and verifies the value in the odoo process:
+   `GROVE_STRIPE_TAX_NURSERY=1 TARGET_REF=<40-char sha> CONFIRM=PROMOTE scripts/prod-modules-promote.sh`
+   (odoocker `docs/RUNBOOK-release-train.md`, "Flag flips are conditional").
+4. The script recreates the odoo container. A plain `restart` keeps the old
+   container env and does **not** activate the flag.
+
+Nursery was cut over this way at the Train #6 promote (2026-12-03, GOL-3801).
 
 ## Rollback
 
-Unset (or set to `0`) `GROVE_STRIPE_TAX_{TENANT}` and restart Odoo. The order
+Run the same odoocker script with `GROVE_STRIPE_TAX_{TENANT}=0`; it recreates
+odoo and verifies the flag is off in the process env (a plain restart does not
+change a container's env). Then drop the slug from `grove_stripe_tax_tenants`
+in odoocker `production/variables.tf`, or the next droplet rebuild turns the
+flag back on. The order
 path reverts to Odoo's WV tax computation with no code change and no data
 migration. In-flight sessions already handed to Stripe with `automatic_tax`
 settle normally; new sessions use the Odoo line again.
@@ -65,3 +81,27 @@ Assert the customer invoice total equals the Stripe charge in both cases.
 With `GROVE_STRIPE_TAX_NURSERY` unset, repeat the WV checkout: the Odoo
 "Sales tax (WV)" line is present on the charge and no Stripe write-back occurs
 — proving the flag-off path falls back to the Odoo computation.
+
+## Proving it on prod
+
+The QA gates run on Stripe **test** keys. Prod runs **live** keys, so Stripe
+test cards are declined there and a QA-style test order is not possible.
+
+A **deposit order proves nothing**: `checkout_session` computes
+`automatic_tax = tax_enabled and not is_deposit`, so a deposit session carries
+no `automatic_tax` and reports $0 tax whether the flag is on or off. From
+Oct 16 to Apr 30 every shipped nursery order is a deposit.
+
+The proof is the **first balance settlement** of a deposit order after the
+flip (the off-session charge at mark-shipped; Josh ruled 2026-12-03 to wait
+for the first spring settlement):
+
+- Good: the order has `grove_stripe_tax_amount` and
+  `grove_stripe_tax_jurisdictions` set, and no alert fired.
+- Bad: a `Stripe Tax FALLBACK on <order>` message in Discord plus the matching
+  chatter note. The ship-time calculation failed and the balance settled on
+  Odoo's tax. The customer was still taxed; reconcile in Stripe Tax and treat
+  the flag as unproven.
+
+Until that settlement happens, the tax shown in the order summary is still
+Odoo's estimate (GOL-4143).
