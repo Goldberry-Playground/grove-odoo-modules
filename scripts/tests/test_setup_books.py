@@ -225,5 +225,109 @@ class TestDryRunWritesNothing(unittest.TestCase):
             mod.run(object(), 1, args)
 
 
+class TestCompanyFilter(unittest.TestCase):
+    """--company farm bootstraps the farm alone, before the nursery is detached."""
+
+    def _harness(self, chart=False, parent=[1, "Goldberry Grove Farm"]):
+        """A harness where the nursery would FAIL preflight (branch, no chart)."""
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, kwargs))
+            if model == "res.company" and method == "search":
+                return [{"Goldberry Grove Farm": 1, "At The Grove Nursery": 3}[args[0][0][2]]]
+            if model == "res.company" and method == "read":
+                return company_read(args, True, chart, parent)
+            if model == "account.journal" and method == "search":
+                return [1]  # BNK1/BILL exist
+            if model == "ir.model.data":
+                return [{"res_id": 99}]
+            return [] if method in ("search", "search_read", "read") else None
+
+        return seen, fake_call
+
+    def _run(self, fake_call, argv):
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            mod.run(object(), 1, mod.parse_args(argv))
+        finally:
+            mod.call = orig
+
+    def test_company_defaults_to_all(self):
+        self.assertEqual(mod.parse_args([]).company, "all")
+
+    def test_resolve_companies_farm_only(self):
+        seen, fake = self._harness()
+        orig = mod.call
+        mod.call = fake
+        try:
+            companies = mod.resolve_companies(object(), 1, "farm")
+        finally:
+            mod.call = orig
+        self.assertEqual(companies, {"farm": 1})
+
+    def test_farm_only_skips_nursery_preflight_and_steps(self):
+        # The nursery is still a branch with no chart; --company farm must not touch it.
+        seen, fake = self._harness()
+        self._run(fake, ["--company", "farm"])
+        touched_nursery_id = [k for m, meth, k in seen if k and k.get("context", {}).get("allowed_company_ids") == [3]]
+        self.assertEqual(touched_nursery_id, [])
+        setups = [k["context"]["allowed_company_ids"] for m, meth, k in seen if meth == "grove_schedule_f_setup"]
+        self.assertEqual(setups, [[1], [1]])  # farm only, twice
+        self.assertNotIn("payment.provider", [m for m, _, _ in seen])
+        self.assertNotIn("account.tax", [m for m, _, _ in seen])
+
+    def test_farm_only_dry_run_writes_nothing(self):
+        seen, fake = self._harness()
+        orig = mod.call
+        mod.call = fake
+        try:
+            mod.run(object(), 1, mod.parse_args(["--dry-run", "--company", "farm"]))
+        finally:
+            mod.call = orig
+        writes = [(m, meth) for m, meth, _ in seen if meth not in READ_METHODS]
+        self.assertEqual(writes, [])
+
+
+class TestWvTax(unittest.TestCase):
+    def _run_ensure(self, existing, dry_run=False):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args))
+            if model == "account.tax" and method == "search":
+                return [existing] if existing else []
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            args = mod.parse_args(["--dry-run"] if dry_run else [])
+            mod.ensure_wv_tax(object(), 1, args, 3)
+        finally:
+            mod.call = orig
+        return seen
+
+    def test_creates_when_absent(self):
+        seen = self._run_ensure(existing=None)
+        creates = [a for m, meth, a in seen if m == "account.tax" and meth == "create"]
+        self.assertEqual(len(creates), 1)
+        vals = creates[0][0]
+        self.assertEqual(vals["name"], "WV Sales Tax 6%")
+        self.assertEqual(vals["type_tax_use"], "sale")
+        self.assertEqual(vals["amount_type"], "percent")
+        self.assertEqual(vals["amount"], 6.0)
+        self.assertEqual(vals["company_id"], 3)
+
+    def test_skips_when_present(self):
+        seen = self._run_ensure(existing=55)
+        self.assertNotIn("create", [meth for m, meth, _ in seen if m == "account.tax"])
+
+    def test_dry_run_plans_no_create(self):
+        seen = self._run_ensure(existing=None, dry_run=True)
+        self.assertNotIn("create", [meth for m, meth, _ in seen if m == "account.tax"])
+
+
 if __name__ == "__main__":
     unittest.main()
