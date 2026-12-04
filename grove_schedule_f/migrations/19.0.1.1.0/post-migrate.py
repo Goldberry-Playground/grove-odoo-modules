@@ -11,6 +11,16 @@ Schedule F. Company 2 has zero 2026 accounting activity (no return dependency) b
 the same statement for correctness, since the SQL is identical and it removes a dangling
 structural problem.
 
+``res.company`` is a ``_parent_store`` model: besides ``parent_id`` it keeps a stored
+``parent_path`` column (the nursery's is ``'1/3/'`` today), and ``root_id`` / ``parent_ids`` — plus
+every ``child_of`` / ``parent_of`` domain — are derived from ``parent_path``, NOT from
+``parent_id``. Updating ``parent_id`` alone would leave ``parent_path`` stale, so ``root_id`` would
+still resolve to the farm and the farm's ``child_of`` queries would still sweep in the nursery —
+accounting isolation stays broken even though ``parent_id`` reads NULL. We therefore rewrite
+``parent_path`` to ``'<id>/'`` in the same statement. Both targets are leaf companies (verified
+live: nursery ``child_ids`` is empty; woodworking is a sibling leaf of the farm), so no descendant
+paths need rewriting — a detached root's path is simply its own id.
+
 Matched by ``name`` (not id) because company ids differ between QA (9/8) and prod (3/2); the
 names are the portable key. ``AND parent_id IS NOT NULL`` makes the migration idempotent: a
 re-run once the companies are already standalone updates 0 rows and raises nothing.
@@ -25,7 +35,8 @@ def migrate(cr, version):
     cr.execute(
         """
         UPDATE res_company
-        SET parent_id = NULL
+        SET parent_id = NULL,
+            parent_path = id::text || '/'
         WHERE name IN ('At The Grove Nursery', 'George George George Woodworking')
           AND parent_id IS NOT NULL
         """
