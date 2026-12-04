@@ -125,6 +125,31 @@ Run these before January payments are entered.
 5. Intercompany balance. Read the 1350 Intercompany balance in each company. The two should offset; give the CPA the one net figure to classify (loan, contribution, or offset against rent).
 6. CPA question list: how to classify the 1350 net; which Schedule F line the farm's rent income belongs on (the books use 4080, line 8); depreciation method and section 179 for each asset; the taxable portion of any line with an a/b split; whether the nursery's Square-era monthly summaries are acceptable support; how to treat owner-paid receipts (account 2900) and owner draws (3100); does rent settled through the intercompany account count as a cash-basis payment?
 
+## 5. Nursery checkout maintenance hold (Train #7 window)
+
+The nursery bootstrap in section 2 has a dangerous window. Once `-u grove_schedule_f` detaches At The Grove Nursery (company 3) from the farm but before `setup_books.py --company nursery` gives it a chart, journals and a company-3 Stripe journal, a nursery Stripe payment can succeed at Stripe while the Odoo `account.payment` post throws (`The journal ... must belong to the same company`) — money captured and not reconciled. A storefront flag pauses nursery checkout for that window.
+
+**The authority for this is odoocker `docs/RUNBOOK-nursery-checkout-hold.md` (odoocker#1077).** Follow that runbook for the exact apply, drain and rollback; this section only brackets the books steps so you do not forget to raise and drop the hold around them.
+
+The flag is `var.nursery_checkout_hold` (bool, default `false`) in the odoocker Terraform. When `true` it emits `CHECKOUT_HOLD=1` (RUN_TIME) on the nursery App Platform app only — on both prod and QA — and nothing else. It lives on the storefront, not in Odoo, so the `-u` and restarts in this window cannot clear it (board ruling, Josh 12-04).
+
+App-side behavior when the hold is on (grove-sites gate, GOL-4194 / grove-sites#1336): the nursery `/api/checkout` and `/api/checkout/session` return **503** `{"code":"checkout_paused"}` before Odoo is called, and `/checkout` shows a brief "checkout is paused" note with the Pay button disabled. Cart, PDP and the shipping quote are unaffected; farm and GGG checkout are unaffected.
+
+**ON — before the Leg B detach, after the gate code is live.** The detach is the `grove_schedule_f` post-migrate and runs as part of the Train #7 Leg B promote (not a hand-run `-u`), so the gate code must already be on prod when it runs. The recommended Train #7 order is Leg A (storefronts) first so the gate is live, then flag ON and drain open Stripe sessions, then Leg B (the detach), then the books steps below. Raise the flag with a targeted `terraform apply` on the nursery app and a `doctl apps create-deployment`, then confirm with the verify curls before `-u grove_schedule_f`. The exact commands and the Cloudflare WAF click-op fallback are in the odoocker runbook; the go/no-go (12-10) records the chosen promote order on the Train #7 manifest (GOL-4097).
+
+While the hold is ON, do the nursery bootstrap from section 2: `-u grove_schedule_f`, confirm nursery `parent_id` is NULL, `setup_books.py --company nursery`, re-point the nursery Stripe provider to the company-3 journal, and confirm a nursery test order posts clean (payment on a company-3 journal, tax not zero). Do not place a real-money test order while the hold is ON. **Do not run `promote-storefronts.yml` or any other apply targeting the nursery app during the window** — those use `main`, where the flag is `false`, and would quietly turn the hold off.
+
+**OFF — after the bootstrap, once the Stripe provider is re-pointed.** Drop the flag with a targeted apply and `create-deployment`, following the odoocker runbook. If the books steps fail, leave the hold ON until they are fixed; the detach is idempotent and nursery stays safely paused.
+
+Verify curl (same body both states — the hold answers before it validates):
+
+```bash
+curl -sS -o /dev/stderr -w '%{http_code}\n' -X POST https://atthegrovenursery.com/api/checkout/session \
+  -H 'Origin: https://atthegrovenursery.com' -H 'Content-Type: application/json' -d '{}'
+```
+
+With the hold ON this returns **503** with `checkout_paused` in the body; with it OFF the same empty `{}` body returns **400** (a validation error for the empty body), confirming the gate is no longer short-circuiting. The `/api/checkout` route behaves the same way.
+
 ## Rules the module enforces
 
 - Every counterpart on the shared bank journal carries exactly one enterprise (Farm, Nursery or Personal) at 100%.
