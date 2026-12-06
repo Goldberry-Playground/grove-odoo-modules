@@ -3669,6 +3669,13 @@ def _mirror_builtin_utm(order, vals):
     "email" rather than spawning a duplicate — and only creates one when none
     matches. Keeps native Odoo UTM pivots in step with the dedicated Char fields;
     best-effort, so a utm write never fails an order.
+
+    utm.source / utm.medium / utm.campaign carry a UNIQUE(name) constraint, so two
+    concurrent checkouts introducing the same brand-new source would both find
+    nothing, both create, and the loser's INSERT would raise an IntegrityError
+    that poisons the whole checkout transaction (GOL-4208). The create is flushed
+    inside a savepoint so the collision rolls back only the savepoint, not the
+    order; the loser then re-reads the row the winner committed.
     """
     for field, utm_model, m2o in order_attribution.UTM_MIRROR:
         name = vals.get(field)
@@ -3677,8 +3684,14 @@ def _mirror_builtin_utm(order, vals):
         Model = order.env[utm_model].sudo()
         record = Model.search([("name", "=ilike", name)], limit=1)
         if not record:
-            record = Model.create({"name": name})
-        order[m2o] = record.id
+            try:
+                with order.env.cr.savepoint():
+                    record = Model.create({"name": name})
+                    order.env.flush_all()
+            except psycopg2.IntegrityError:
+                record = Model.search([("name", "=ilike", name)], limit=1)
+        if record:
+            order[m2o] = record.id
 
 
 def _apply_order_attribution(order, payload):

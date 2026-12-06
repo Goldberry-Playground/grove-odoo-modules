@@ -78,6 +78,9 @@ _JOURNAL_SPECS = {
             "keep_name": True,
         },
         {"code": "STRP", "name": "Stripe (farm)", "type": "bank"},
+        # Venmo is farm-only (Josh ruled 2026-12-04, GOL-4041); it must not appear
+        # under the nursery.
+        {"code": "VENM", "name": "Venmo clearing", "type": "cash"},
         {
             "code": "OWNR",
             "name": "Owner paid",
@@ -92,7 +95,6 @@ _JOURNAL_SPECS = {
         {"code": "MISC", "name": "Miscellaneous Operations", "type": "general"},
         {"code": "STRP", "name": "Stripe (nursery)", "type": "bank"},
         {"code": "SQR", "name": "Square clearing", "type": "bank"},
-        {"code": "VENM", "name": "Venmo clearing", "type": "cash"},
         {"code": "CSH", "name": "Cash", "type": "cash"},
     ],
 }
