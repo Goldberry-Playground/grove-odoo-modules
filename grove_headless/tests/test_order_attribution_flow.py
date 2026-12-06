@@ -16,7 +16,9 @@ conftest.py's collect_ignore_glob — it needs the Odoo runtime):
 
 import json
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
+import psycopg2
 from odoo.addons.grove_headless.controllers import main as grove_main
 from odoo.tests import TransactionCase, tagged
 from odoo.tests.common import HttpCase, get_db_name, new_test_user
@@ -116,6 +118,43 @@ class TestOrderAttributionWrite(GroveTaxFixtureMixin, TransactionCase):
         self.assertEqual((order.source_id.name or "").lower(), "instagram")
         self.assertEqual((order.medium_id.name or "").lower(), "email")
         self.assertEqual((order.campaign_id.name or "").lower(), "fall-sale-2026")
+
+    def test_concurrent_new_source_recovers_without_failing_the_order(self):
+        """Two checkouts introducing the same brand-new utm.source race (GOL-4208).
+
+        utm.source carries a UNIQUE(name), so both searching empty and both
+        creating means the loser's INSERT raises IntegrityError. Before the fix
+        that error (uncaught inside the order transaction) poisoned the whole
+        checkout. We simulate the loser: its first search misses the winner's
+        row, its create collides, and the savepoint-guarded recovery re-reads the
+        winner's record and stamps it — leaving the order writable, never failed.
+        """
+        order, _error = self._create(None)
+        self.assertTrue(order)
+        winner = self.env["utm.source"].create({"name": "racecondition"})
+        Source = type(self.env["utm.source"])
+        real_search = Source.search
+        seen = {"n": 0}
+
+        def flaky_search(recs, domain, *a, **k):
+            # The loser searched before the winner committed: first lookup misses,
+            # the post-collision recovery lookup finds the winner's row.
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return recs.browse()
+            return real_search(recs, domain, *a, **k)
+
+        def colliding_create(recs, vals):
+            raise psycopg2.IntegrityError("duplicate key value violates unique constraint")
+
+        with patch.object(Source, "search", flaky_search), patch.object(Source, "create", colliding_create):
+            grove_main._mirror_builtin_utm(order, {"grove_utm_source": "racecondition"})
+
+        self.assertEqual(order.source_id, winner)
+        # The order transaction survived the collision: a follow-up write succeeds
+        # (an aborted cursor would raise here), proving attribution never failed it.
+        order.write({"grove_utm_term": "post-race"})
+        self.assertEqual(order.grove_utm_term, "post-race")
 
 
 @tagged("post_install", "-at_install")

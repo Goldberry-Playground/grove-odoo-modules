@@ -23,13 +23,23 @@ def company_read(args, shared_bank, chart="generic_coa", parent=False):
 class TestJournalSpecs(unittest.TestCase):
     def test_farm_journals_include_shared_bank_flag_and_owner_paid(self):
         by_code = {j["code"]: j for j in mod.journal_specs("farm")}
-        self.assertEqual(set(by_code), {"BNK1", "BILL", "STRP", "OWNR"})
+        self.assertEqual(set(by_code), {"BNK1", "BILL", "STRP", "VENM", "OWNR"})
         self.assertEqual(by_code["BNK1"]["name"], "Shared bank (2026)")
         self.assertTrue(by_code["BNK1"]["grove_enterprise_required"])
         self.assertEqual(by_code["STRP"]["name"], "Stripe (farm)")
         self.assertEqual(by_code["STRP"]["type"], "bank")
         self.assertEqual(by_code["OWNR"]["type"], "bank")
         self.assertEqual(by_code["OWNR"]["default_account_code"], "2900")
+
+    def test_venmo_is_farm_only(self):
+        # Venmo is farm-only (Josh ruled 2026-12-04, GOL-4041 / GOL-4208): it lives
+        # on the farm as a cash clearing journal and never under the nursery.
+        farm = {j["code"]: j for j in mod.journal_specs("farm")}
+        nursery = {j["code"] for j in mod.journal_specs("nursery")}
+        self.assertIn("VENM", farm)
+        self.assertEqual(farm["VENM"]["name"], "Venmo clearing")
+        self.assertEqual(farm["VENM"]["type"], "cash")
+        self.assertNotIn("VENM", nursery)
 
     def test_farm_bills_and_owner_paid_require_an_enterprise(self):
         by_code = {j["code"]: j for j in mod.journal_specs("farm")}
@@ -42,12 +52,11 @@ class TestJournalSpecs(unittest.TestCase):
 
     def test_nursery_journals_cover_every_channel(self):
         specs = {j["code"]: j for j in mod.journal_specs("nursery")}
-        self.assertEqual(set(specs), {"INV", "BILL", "MISC", "STRP", "SQR", "VENM", "CSH"})
+        self.assertEqual(set(specs), {"INV", "BILL", "MISC", "STRP", "SQR", "CSH"})
         self.assertEqual(specs["INV"]["type"], "sale")
         self.assertEqual(specs["BILL"]["type"], "purchase")
         self.assertEqual(specs["MISC"]["type"], "general")
         self.assertEqual(specs["SQR"]["type"], "bank")
-        self.assertEqual(specs["VENM"]["type"], "cash")
         self.assertEqual(specs["CSH"]["type"], "cash")
         self.assertEqual(specs["STRP"]["name"], "Stripe (nursery)")
 
