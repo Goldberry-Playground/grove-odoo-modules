@@ -2149,6 +2149,84 @@ class ProductTemplate(models.Model):
             created += 1
         return created
 
+    # ── Untaxed sellable-goods audit (GOL-4143) ─────────────────────────
+    @api.model
+    def _grove_audit_untaxed_goods(self):
+        """Sellable goods (non-service) carrying no sales tax, across companies.
+
+        The promote money guard (odoocker ``prod-modules-promote.sh``) only
+        verifies each company's default ``account_sale_tax_id`` and the GROVE-SHIP
+        product, so a goods product created later — e.g. via the admin UI — with an
+        empty ``taxes_id`` sails straight through it (prod order S11535: template 87
+        "Black Walnut (Bareroot)" had no customer tax, GOL-4143). This finds those.
+
+        ``taxes_id`` is resolved in the company context — ``_retrofit_product_taxes``
+        converges it per company — so a template shared across companies
+        (``company_id`` = False) can be taxed in one and untaxed in another; a
+        template is flagged when it is untaxed in ANY company that may sell it.
+        Service products are excluded: consult services and other services
+        legitimately carry no sales tax (GOL-4143). Returns the distinct offending
+        templates, ordered by name.
+        """
+        Template = self.env["product.template"].sudo()
+        offending_ids = set()
+        for company in self.env["res.company"].sudo().search([]):
+            bad = Template.with_company(company).search(
+                [
+                    ("sale_ok", "=", True),
+                    ("type", "!=", "service"),
+                    ("company_id", "in", [company.id, False]),
+                    ("taxes_id", "=", False),
+                ]
+            )
+            offending_ids.update(bad.ids)
+        return Template.browse(sorted(offending_ids)).sorted("name")
+
+    @api.model
+    def cron_audit_untaxed_goods(self):
+        """Daily: report sellable goods with no sales tax to ops (GOL-4143).
+
+        The nightly soft counterpart to the promote money guard — it catches a
+        goods product created *between* promotes (the guard only runs at promote).
+        Discord-only, like the planner/consult sections of the listing audit; the
+        hard gate is the money guard + ``test_untaxed_goods_audit``. Never changes
+        any product.
+        """
+        offending = self._grove_audit_untaxed_goods()
+        if not offending:
+            _logger.info("untaxed-goods audit: every sellable goods product carries a sales tax")
+            return
+        self._grove_audit_post_untaxed_discord(offending)
+        _logger.warning(
+            "untaxed-goods audit: %d sellable goods product(s) with no sales tax: %s",
+            len(offending),
+            ", ".join(offending.mapped("display_name")),
+        )
+
+    @api.model
+    def _grove_audit_untaxed_text(self, products):
+        """Ops-channel summary for the untaxed-goods audit (pure, for shape tests)."""
+        names = ", ".join(products.mapped("display_name"))
+        return f"{len(products)} sellable goods product(s) with no sales tax: {names}"
+
+    @api.model
+    def _grove_audit_post_untaxed_discord(self, products):
+        """Post the untaxed-goods summary to the ops Discord webhook (best-effort).
+
+        Reuses the same env-var mechanism as the listing audit; a missing webhook
+        logs and no-ops (the WARNING log line in ``cron_audit_untaxed_goods`` is
+        the durable half). Targets the ops channel — this is a data-quality report.
+        """
+        url = os.environ.get("DISCORD_OPS_WEBHOOK_URL", "")
+        if not url:
+            _logger.info("untaxed-goods audit: DISCORD_OPS_WEBHOOK_URL unset — skipping Discord post")
+            return
+        text = tag_discord_message(self.env, self._grove_audit_untaxed_text(products))
+        try:
+            requests.post(url, json={"content": text[:2000]}, timeout=10)
+        except Exception:
+            _logger.warning("untaxed-goods audit: Discord notify failed", exc_info=True)
+
     # ── Product-photo resolution guardrail (GOL-837) ────────────────────
     # The storefront can't add resolution a source lacks, so we surface the
     # stored photo's pixel size here and flag anything below the storefront
