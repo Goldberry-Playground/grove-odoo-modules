@@ -2,11 +2,13 @@
 
 How to bring the 2026 books up, run the month loop, and produce the year-end package. The module is `grove_schedule_f`; see its README for the account map. Penny's exact steps are in `docs/penny-month-close.md`.
 
-All scripts read `ODOO_URL`, `ODOO_DB`, `ODOO_USER` and `ODOO_PASSWORD` from the environment. Export them in your shell first. Never type the password inline in a command.
+All scripts read `ODOO_URL`, `ODOO_DB`, `ODOO_USER` and `ODOO_PASSWORD` from the environment. Export them in your shell first. Never type the password inline in a command. The script defaults are for local development (`http://localhost:8069`, database `Goldberry`). Production is one database named `odoo` at `https://odoo.gatheringatthegrove.com`, so set `ODOO_URL` and `ODOO_DB` to those for a prod run.
+
+**State on prod as of 2026-12-06 (read this before section 2).** `grove_schedule_f` 19.0.1.0.0 is installed (Train #6). At The Grove Nursery is still a branch company of Goldberry Grove Farm (`parent_id` is set), so the nursery preflight fails and a run for both companies stops before it writes anything. The detach is the `grove_schedule_f` 19.0.1.1.0 migration (`grove_schedule_f/migrations/19.0.1.1.0/post-migrate.py`), which reaches prod with the Train #7 Leg B promote (planned Wed 2026-12-16); it detaches the nursery and George George George Woodworking. Until then only the farm can be bootstrapped: pass `--company farm`. The nursery steps (`--company nursery`, the nursery Stripe feed, the provider repoint) come after the promote, inside the checkout hold in section 5.
 
 ## 1. One-time bootstrap (Josh, in the UI)
 
-1. Stripe feed for the nursery. Open the nursery company's `STRP` journal, set its bank feed to the online statement provider `account_statement_import_online_stripe`, and paste a read-only Stripe key. Use a restricted key with read access only.
+1. Stripe feed for the nursery. Open the nursery company's `STRP` journal, set its bank feed to the online statement provider `account_statement_import_online_stripe`, and paste a read-only Stripe key. Use a restricted key with read access only. This step needs two things that are not on prod before Train #7: the nursery `STRP` journal (created by `setup_books.py --company nursery`) and the OCA module `account_statement_import_online_stripe` (in the Odoo image, added to the prod auto-upgrade list by the Train #7 rider in odoocker `docs/RUNBOOK-release-train.md`).
 2. API key for the Grove Agents user. `setup_books.py` creates `agents@goldberrygrove.farm` without a password. Open that user in Settings > Users, and create an API key for it from the Account Security tab. Store the key in the AgenticOS Infra item in 1Password. Do not paste it anywhere else.
 3. Bind the key into Penny's MCP configuration in Paperclip as an env binding on the Penny agent. Read the agent's current env first, merge the new binding into it, and write the merged result back. Never replace the whole env, because a PATCH shallow-merges and drops what you leave out.
 
@@ -14,11 +16,19 @@ All scripts read `ODOO_URL`, `ODOO_DB`, `ODOO_USER` and `ODOO_PASSWORD` from the
 
 Run in this order. Josh runs these from his own terminal.
 
-1. Install the module first. git-sync picks up the merged branch; then confirm in Apps that `grove_schedule_f` is installed (not just listed). The setup script needs the module's accounts, journal flags and the Grove Agents group.
+1. Install the module first, then confirm in Apps that `grove_schedule_f` is installed (not just listed). On prod it has been installed since Train #6 (2026-12-02). Prod runs a pinned commit, so a merge to `main` does not reach it; a newer module version arrives with the next release train's Leg B. The setup script needs the module's accounts, journal flags and the Grove Agents group.
 2. Dry-run the bootstrap (step below).
 3. Run it for real only when the dry-run output looks right.
 
-Check the plan for the bootstrap without writing anything:
+`setup_books.py` takes `--company {farm,nursery,all}` (default `all`). `--company farm` skips the nursery preflight and every nursery-only step (nursery journals, the Stripe provider repoint, the nursery WV sales tax), so the farm can be bootstrapped while the nursery is still a branch. `--company nursery` runs only the nursery side. `all` runs both and needs the nursery already detached.
+
+Check the plan for the bootstrap without writing anything. Farm only (the only form that works on prod before the Train #7 promote):
+
+```bash
+python3 scripts/setup_books.py --dry-run --company farm
+```
+
+Both companies (after the nursery is detached):
 
 ```bash
 python3 scripts/setup_books.py --dry-run
@@ -26,19 +36,30 @@ python3 scripts/setup_books.py --dry-run
 
 Before continuing, the dry-run output must show:
 
-- the preflight line for the nursery with a `chart_template` value and `parent_id=False` (the script stops otherwise);
+- for `--company farm`: the line `SKIP nursery preflight (--company farm)`, and only farm rows in the verification table;
+- for `all` or `--company nursery`: the preflight line for the nursery with a `chart_template` value and `parent_id=False` (the script stops otherwise). `parent_id=False` is only true once the `grove_schedule_f` 19.0.1.1.0 migration has run on that database (Train #7 Leg B on prod). If the script stops with "is a branch of ... (parent_id is set)", do not edit the company by hand; run `--company farm` and wait for the promote;
 - 7 farm journals in the verification table, including `BNK1`;
 - 0 nursery journals (they are created by the real run);
-- the payment provider 24 (nursery Stripe) currently pointing at the farm bank journal, which the real run repoints to the nursery `STRP` journal once it exists;
-- any posted moves in the posted-moves list: verify each one is confirmed test data before proceeding.
+- the payment provider 24 (nursery Stripe) currently pointing at the farm bank journal, which the real run repoints to the nursery `STRP` journal once it exists (nursery runs only);
+- the posted-moves list. On prod the two posted moves are real entries, not test data: leave them alone and do not use the reset flags. On a test database, verify each listed move is confirmed test data before you use them.
 
-If any of these differ, stop and find out why before the real run. The real run calls `grove_schedule_f_setup` on both companies twice: once before it creates the journals and again after, so the new nursery sale and purchase journals get the 4020 and 6320 defaults.
+If any of these differ, stop and find out why before the real run. The real run calls `grove_schedule_f_setup` on each selected company twice: once before it creates the journals and again after, so the new nursery sale and purchase journals get the 4020 and 6320 defaults.
 
-**For the production bootstrap, run the setup without any reset flags:**
+Venmo journal: Josh ruled on 2026-12-04 that the Venmo clearing journal belongs to the farm company only. `setup_books.py` at this commit still creates `VENM` under the nursery (`_JOURNAL_SPECS["nursery"]`) and not under the farm. Settle that in the script before the nursery run; do not create a second Venmo journal by hand to work around it.
+
+**For the production bootstrap, run the setup without any reset flags.** Farm only, before the Train #7 promote:
 
 ```bash
-python3 scripts/setup_books.py
+python3 scripts/setup_books.py --company farm
 ```
+
+Nursery, after the promote has detached it and while the checkout hold in section 5 is on:
+
+```bash
+python3 scripts/setup_books.py --company nursery
+```
+
+(`python3 scripts/setup_books.py` with no `--company` does both in one run and is only valid once the nursery is detached.)
 
 The reset flags (`--reset-test-entries` and `--reset-ref-pattern`) delete posted moves permanently and cannot be undone. Only use them when the posted-moves list contains confirmed test data with no real transactions. If the list contains real customer transactions, do not use these flags.
 
@@ -128,6 +149,8 @@ Run these before January payments are entered.
 ## 5. Nursery checkout maintenance hold (Train #7 window)
 
 The nursery bootstrap in section 2 has a dangerous window. Once `-u grove_schedule_f` detaches At The Grove Nursery (company 3) from the farm but before `setup_books.py --company nursery` gives it a chart, journals and a company-3 Stripe journal, a nursery Stripe payment can succeed at Stripe while the Odoo `account.payment` post throws (`The journal ... must belong to the same company`) — money captured and not reconciled. A storefront flag pauses nursery checkout for that window.
+
+**Status 2026-12-06: the hold is not available yet.** odoocker#1077 (the `nursery_checkout_hold` variable and its runbook) and grove-sites#1336 (the storefront gate) are both open and unmerged, so `docs/RUNBOOK-nursery-checkout-hold.md` is not on odoocker `main` and setting the variable does nothing today. Both must be merged, and the gate must be on prod, before the Train #7 Leg B. Until then this section describes the plan, not something you can run.
 
 **The authority for this is odoocker `docs/RUNBOOK-nursery-checkout-hold.md` (odoocker#1077).** Follow that runbook for the exact apply, drain and rollback; this section only brackets the books steps so you do not forget to raise and drop the hold around them.
 

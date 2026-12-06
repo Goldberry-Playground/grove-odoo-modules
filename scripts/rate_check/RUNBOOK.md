@@ -143,8 +143,9 @@ python3 scripts/rate_check/staleness.py      # or just this, locally — no netw
 
 When the quote source is unavailable, **do not hand-edit
 `shipping_rates.json`.** A direct edit bypasses all three safety gates: the
-`ceil(quote + per-box packaging + $2.00)` target formula, the monotonicity guard,
-and the `$1` drift gate — on 20 cells, by hand.
+`quote + flat $2.50` target formula (Josh 2026-10-13: no packaging, no buffer,
+no round-up), the monotonicity guard, and the `$1` drift gate — on 10 cells
+(5 zones × 2 cartons), by hand.
 
 Instead, record the **raw carrier quotes** and let the script do the maths:
 
@@ -154,7 +155,7 @@ Instead, record the **raw carrier quotes** and let the script do the maths:
    numbers behind it).
 2. `python3 scripts/rate_check/probe_states.py` prints each zone's reference
    corner and every box's geometry + representative billable weight.
-3. For each of the 20 zone × box cells, read the least-cost **allowlisted
+3. For each of the 10 zone × carton cells, read the least-cost **allowlisted
    ground** quote (UPS Ground `03` / UPS Ground Saver `93` / USPS Ground
    Advantage `GroundAdvantage`, residential) and record `quote` plus the
    `carrier` / `service` / `service_title` you read it off. All four are
@@ -281,7 +282,7 @@ outside CI with a bare `POST` to the same URL. There is nothing to retry:
 
 - `grove_headless/data/shipping_rates.json` is **left untouched** — the run exits
   1 *before* any rewrite, so published rates stay the last real probed values
-  (last rewritten `2026-09-21`, commit `4a6ace5`). Checkout is orders-of-magnitude
+  (last rewritten from manual quotes dated `2026-10-13`: `_rates_verified_on` / `_rates_source: manual` in the file). Checkout is orders-of-magnitude
   safer than a zeroed or partially-published table.
 - Rates **fossilize** from here. A UPS/USPS increase silently under-bills every
   ship-to order, which is the exact failure GOL-1312's guard exists to surface.
@@ -299,8 +300,10 @@ sanctioned way forward is the Train #4 keyless persisted `RatesQuery` client
 (gom#347). The cron lines are kept, commented, in the workflow with the
 re-enable condition next to them. **Re-enable only when both hold:**
 
-1. the gom#347 step-1 client (`RATES_QUERY_HASH` pin, watched weekly by
-   `pirateship-query-drift.yml`) is merged to main, and
+1. `rate_check.py` quotes through the keyless persisted client. The client
+   itself is on `main` since gom#437 (`PERSISTED_QUERY_HASH` in
+   `grove_headless/models/pirateship_rates.py`, watched weekly by
+   `pirateship-query-drift.yml`), but `rate_check.py` does not use it yet, and
 2. a manual `workflow_dispatch` with `dry_run=true` on main exits 0.
 
 While the cron is off, the freshness guard (`staleness.py`, warn 14 d / fail
@@ -312,13 +315,15 @@ money path). The three live options, with the trade-off that matters:
 
 | Option | Cost / effort | Catch |
 |---|---|---|
-| Quote via **Shippo** again (`SHIPPO_API_KEY` is already provisioned in this repo) | Lowest — the pre-`GOL-2270` quote path is `git show 1207093^:scripts/rate_check/rate_check.py` | Reintroduces quote/purchase divergence: labels are bought on Pirate Ship, so a Shippo quote is no longer the rate we pay (the whole reason GOL-2270 moved quoting) |
+| Quote via **Shippo** again (not an option any more: Shippo is retired, Pirate Ship is the only label channel) | Lowest — the pre-`GOL-2270` quote path is `git show 1207093^:scripts/rate_check/rate_check.py` | Reintroduces quote/purchase divergence: labels are bought on Pirate Ship, so a Shippo quote is no longer the rate we pay (the whole reason GOL-2270 moved quoting) |
 | Carrier APIs direct (**UPS** + **USPS** developer APIs) | Highest — two auth flows, two rate schemas, new secrets | Published carrier rates, not Pirate Ship's discounted rates → quotes come out *high*, overcharging unless a discount factor is modelled |
 | Ask Pirate Ship for sanctioned API / rate-card access | Unknown — a support request | Historically no public API; may be a flat "no". Cheapest to *ask* and it is the only option with no divergence |
 
-Until one lands, the rate table is maintained by hand: probe pirateship.com in a
-browser and edit `shipping_rates.json` through a normal PR (the monotonicity and
-zone invariants still gate it via `scripts/rate_check/tests/`).
+Until one lands, the rate table is refreshed by hand through
+`rate_check.py --manual-quotes` (see "Refreshing the table without a quote
+source" above): read the quotes off pirateship.com in a browser, record them in
+the quotes file and let the script write `shipping_rates.json`. Never edit
+`shipping_rates.json` directly.
 
 **Verify a candidate fix offline, no vendor calls:**
 
