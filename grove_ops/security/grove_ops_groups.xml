@@ -2,13 +2,30 @@
 <odoo noupdate="1">
     <!--
       Task 6 (GOL-4018, s11.2): the three farm-ops roles, designed rather than
-      defaulted. Worker < Lead < Owner, each implying the one below. They imply
-      ONLY base.group_user, so a member's access to tasks, hours, time off and
-      the transfers they pack comes solely from the grove record rules in
-      grove_ops_rules.xml — never from the broad project/timesheet app groups.
-      That is what keeps the worker scope tight (no accounting, no sales, no
-      other people's hours): absent the app groups, those models are simply out
-      of reach unless a grove rule opens a scoped row.
+      defaulted. Worker < Lead < Owner, each implying the one below.
+
+      A worker implies base.group_user AND hr_timesheet.group_hr_timesheet_user.
+      The timesheet-user group is required, not a convenience: a worker who logs
+      hours is a timesheet user by definition. Without it the OCA/Odoo timesheet
+      stack is unreachable in ways that break the core "log my own hours" flow —
+      the group-gated project.task field is_timeoff_task (read by
+      account.analytic.line._check_can_create on every line create) and the OCA
+      hr_timesheet.sheet.new.analytic.line grid model (touched by the sheet
+      write path) are both granted only to group_hr_timesheet_user.
+
+      Crucially this does NOT widen the scope the audit flagged:
+        * group_hr_timesheet_user implies ONLY base.group_user — NOT
+          project.group_project_user — so the task-visibility tightening in
+          grove_ops_rules.xml (which keys off NOT having the project app group)
+          stays in force and a plain worker still sees only their own tasks.
+        * its account.analytic.line rule (timesheet_line_rule_user) is
+          own-scoped (user_id = me, ANDed), so it ORs with our own-hours rule
+          without exposing anyone else's hours.
+      Everything beyond timesheets — tasks, the transfers they pack, the weeks
+      they can edit — is still gated solely by the grove record rules in
+      grove_ops_rules.xml, never by the broad project/timesheet-approver app
+      groups. That is what keeps the worker scope tight (no accounting, no
+      sales, no other people's tasks or hours).
 
       Installing these groups assigns NOBODY. The seven existing users keep
       their current rights until Phase 2 assigns each a role from a list Josh
@@ -37,7 +54,7 @@
     <record id="group_worker" model="res.groups">
         <field name="name">Worker</field>
         <field name="privilege_id" ref="privilege_grove_ops"/>
-        <field name="implied_ids" eval="[(4, ref('base.group_user'))]"/>
+        <field name="implied_ids" eval="[(4, ref('base.group_user')), (4, ref('hr_timesheet.group_hr_timesheet_user'))]"/>
         <field name="comment">Own tasks, own hours, own time off, and the transfers they pack. No accounting, no sales orders or prices, no other people's hours.</field>
     </record>
 

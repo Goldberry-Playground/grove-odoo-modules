@@ -19,8 +19,10 @@ class TestAspectCoverage(TransactionCase):
         self.assertEqual(self.employee.grove_aspect_project_ids, self.aspect_a + self.aspect_b)
 
     def test_domain_excludes_non_aspect_projects(self):
+        # Odoo 19 dropped Field.get_domain_list; the field carries a static list
+        # domain, so read it straight off the field.
         field = self.employee._fields["grove_aspect_project_ids"]
-        domain = field.get_domain_list(self.employee)
+        domain = field.domain
         self.assertIn(("grove_is_aspect", "=", True), domain)
         # A non-aspect project is not among the selectable set under that domain.
         selectable = self.env["project.project"].search(domain)
