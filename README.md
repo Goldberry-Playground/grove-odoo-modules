@@ -55,13 +55,14 @@ Each React website sends an `X-Grove-Tenant` header. The `grove_headless` module
 
 | Module | Version | Purpose | Status |
 |--------|---------|---------|--------|
-| `grove_headless` | 19.0.1.115.0 | REST API + multi-tenant routing + nursery potting-batch workflow + shipping zone engine | Active |
+| `grove_headless` | 19.0.1.116.0 | REST API + multi-tenant routing + nursery potting-batch workflow + shipping zone engine | Active |
 | `grove_support` | 19.0.1.2.0 | Livechat glue: partner match, `crm.lead` per chat, recent-orders internal note, Discord ping (GOL-2022) | Active |
 | `grove_calendar` | 19.0.1.4.0 | Public `calendar.event` to Discord: weekly "Coming up" webhook digest, Monday 12:00 UTC, plus native Discord scheduled events (`models/calendar_discord.py`) and the public `GET /grove/api/v1/events` feed (GOL-3830) | Active |
-| `grove_schedule_f` | 19.0.1.0.0 | Schedule F books for the farm and nursery (see `grove_schedule_f/README.md`). Depends on the OCA addons `account_reconcile_oca` and `account_statement_import_sheet_file`, which must be on the Odoo addons path | Active |
+| `grove_schedule_f` | 19.0.1.1.0 | Schedule F books for the farm and nursery (see `grove_schedule_f/README.md`). Depends on the OCA addons `account_reconcile_oca` and `account_statement_import_sheet_file`, which must be on the Odoo addons path | Active |
+| `grove_ops` | 19.0.1.0.0 | Farm ops Phase 2 people layer: projects, worker roles, week approval of timesheets, sweat-equity register (GOL-4018). On `main` only, not on prod until Train #7 | Active |
 | `web_dark_mode` | 19.0.1.0.0 | Vendored OCA `web_dark_mode`: dark mode for the Odoo backend (AGPL-3) | Vendored |
 
-Versions are the `version` key in each module's `__manifest__.py` on `main`. Production runs a pinned commit, not `main`: as of 2026-12-02 (Train #6) that is commit `5948f959` (`grove_headless` 19.0.1.115.0), which was also the head of `main` on that day, so it carries no `prod-pin-*` tag. The live pin is `custom_modules_ref` in odoocker `infra/terraform/environments/production/variables.tf`.
+Versions are the `version` key in each module's `__manifest__.py` on `main`. Production runs a pinned commit, not `main`: as of 2026-12-02 (Train #6) that is commit `5948f959` (`grove_headless` 19.0.1.115.0), which was also the head of `main` on that day, so it carries no `prod-pin-*` tag. As of 2026-12-06 `main` is ahead of that pin (`grove_headless` 19.0.1.116.0 with live ZIP quotes behind a flag that ships off, `grove_schedule_f` 19.0.1.1.0 with the migration that detaches the nursery and woodworking companies from the farm, `grove_ops`, and the bearer route `GET /orders/attribution`); prod still has `grove_headless` 19.0.1.115.0 and `grove_schedule_f` 19.0.1.0.0, and none of the newer code is on prod until Train #7. The live pin is `custom_modules_ref` in odoocker `infra/terraform/environments/production/variables.tf`.
 
 ### grove_headless
 
