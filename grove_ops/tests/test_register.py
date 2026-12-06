@@ -24,7 +24,7 @@ class TestSweatEquityRegister(TransactionCase):
                     "email": "rex.register@grove.test",
                     "company_id": cls.company.id,
                     "company_ids": [(6, 0, cls.company.ids)],
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
                 }
             )
         )
@@ -41,7 +41,7 @@ class TestSweatEquityRegister(TransactionCase):
                     "email": "ada.approver@grove.test",
                     "company_id": cls.company.id,
                     "company_ids": [(6, 0, cls.company.ids)],
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
                 }
             )
         )
