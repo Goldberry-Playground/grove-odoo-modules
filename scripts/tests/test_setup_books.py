@@ -386,6 +386,76 @@ class TestProductRebindPlan(unittest.TestCase):
         self.assertEqual(self.plan([{"id": 5, "taxes_id": []}]), [{"template_id": 5, "taxes_id": [self.STATE]}])
 
 
+class TestCompanyAccountPointers(unittest.TestCase):
+    """ensure_company_account_pointers: rebind farm pointers onto the company-3 twin.
+
+    The GOL-4219 blocker: the farm accounts the nursery pointers still hold must be
+    read under a FARM-FIRST context, or Odoo 19's account.account rule AccessErrors
+    the farm account and ``code`` (computed at env.company.root_id) reads empty.
+    """
+
+    FARM = 1
+    NURSERY = 3
+
+    def _run(self):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args, kwargs))
+            if model == "res.company" and method == "search":
+                # _farm_first_ctx resolves the farm company by name.
+                return [self.FARM] if args[0][0][2] == mod.COMPANY_NAMES["farm"] else []
+            if model == "res.company" and method == "read":
+                # suspense -> a farm account (company 1); transfer -> an existing
+                # company-3 account; the two cash-difference pointers unset.
+                return [
+                    {
+                        "account_journal_suspense_account_id": [101, "Farm suspense"],
+                        "transfer_account_id": [303, "Nursery transfer"],
+                    }
+                ]
+            if model == "account.account" and method == "read":
+                return [
+                    {"id": 101, "code": "101700", "company_ids": [self.FARM]},
+                    {"id": 303, "code": "104000", "company_ids": [self.NURSERY]},
+                ]
+            if model == "account.account" and method == "search":
+                # the company-3 twin of the farm suspense account (code 101700)
+                return [401]
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            args = mod.parse_args([])
+            mod.ensure_company_account_pointers(object(), 1, args, self.NURSERY)
+        finally:
+            mod.call = orig
+        return seen
+
+    def test_farm_account_read_uses_a_farm_first_context(self):
+        seen = self._run()
+        reads = [kw for m, meth, a, kw in seen if m == "account.account" and meth == "read"]
+        self.assertEqual(len(reads), 1)
+        allowed = reads[0]["context"]["allowed_company_ids"]
+        # Farm first (so it is env.company and farm codes resolve), nursery kept.
+        self.assertEqual(allowed, [self.FARM, self.NURSERY])
+
+    def test_farm_pointer_rebinds_to_company3_twin(self):
+        seen = self._run()
+        writes = [a for m, meth, a, kw in seen if m == "res.company" and meth == "write"]
+        self.assertEqual(writes, [[[self.NURSERY], {"account_journal_suspense_account_id": 401}]])
+
+    def test_existing_company3_pointer_is_left_alone(self):
+        seen = self._run()
+        # transfer_account_id already resolves to a company-3 account -> no twin
+        # search for its code, no write touching that field.
+        searches = [a[0] for m, meth, a, kw in seen if m == "account.account" and meth == "search"]
+        self.assertTrue(all("104000" not in str(dom) for dom in searches))
+        writes = [a for m, meth, a, kw in seen if m == "res.company" and meth == "write"]
+        self.assertTrue(all("transfer_account_id" not in a[1] for a in writes))
+
+
 class TestAgentUser(unittest.TestCase):
     """ensure_agent_user must survive a single-company run and never strip companies."""
 
