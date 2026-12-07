@@ -144,6 +144,11 @@ class TestSharedProductKeepBothTax(GroveTaxFixtureMixin, TransactionCase):
             .with_company(self.nursery)
             .create({"name": "KeepBoth Nursery Taxes (test)", "company_id": self.nursery.id})
         )
+        # account.tax.country_id is also NOT NULL in Odoo 19 and defaults from the
+        # company's account_fiscal_country_id, which is unset on a freshly-created
+        # standalone company (no chart installed). Reuse the farm tax's country —
+        # it satisfies the DB constraint and keeps both WV taxes in the same
+        # fiscal country, which is what the real detached topology looks like.
         self.nursery_state = (
             self.env["account.tax"]
             .with_company(self.nursery)
@@ -155,6 +160,7 @@ class TestSharedProductKeepBothTax(GroveTaxFixtureMixin, TransactionCase):
                     "type_tax_use": "sale",
                     "company_id": self.nursery.id,
                     "tax_group_id": nursery_tax_group.id,
+                    "country_id": self.farm_state.country_id.id,
                 }
             )
         )
