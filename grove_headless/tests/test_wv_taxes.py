@@ -97,6 +97,126 @@ class TestWvSalesTax(GroveTaxFixtureMixin, TransactionCase):
 
 
 @tagged("post_install", "-at_install")
+class TestSharedProductKeepBothTax(GroveTaxFixtureMixin, TransactionCase):
+    """GOL-4185 keep-both: a company-less (shared) product carries EVERY Grove
+    root's WV 6% state tax, so a farm order and a nursery order on the SAME shared
+    product are each taxed 6% — never 0%.
+
+    Once At The Grove Nursery is detached into its own accounting root, the farm's
+    WV tax is no longer usable on a nursery order and vice versa. If the shared
+    orchard catalog (gift cards, POS system products, …) carried only one root's
+    tax, a sale by the OTHER root would resolve no tax and under-collect. The fix
+    keeps both taxes on the shared ``taxes_id``; Odoo's
+    ``account.tax._filter_taxes_by_company`` returns the closest-company match per
+    line, so each order is charged its own root's 6%.
+
+    Modelled with a standalone nursery company (parent_id unset) so it mirrors the
+    post-detach topology. The nursery tax uses a distinct name on purpose: the
+    chartless CI DB enforces account.tax name-uniqueness globally (see
+    tests/common.py), and the order-time filter keys off the owning COMPANY, not
+    the name — which is the whole mechanism under test.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.farm = self.env.ref("base.main_company")
+        self.farm_state = self.env["account.tax"].search(
+            [
+                ("name", "=", WV_STATE_NAME),
+                ("company_id", "=", self.farm.id),
+                ("amount_type", "=", "percent"),
+            ],
+            limit=1,
+        )
+        self.assertTrue(self.farm_state, "farm WV state tax must exist (fixture)")
+
+        # A detached nursery root (no parent) with its own WV 6% state tax.
+        self.nursery = self.env["res.company"].create(
+            {"name": "KeepBoth Nursery (test)", "currency_id": self.farm.currency_id.id}
+        )
+        self.assertFalse(self.nursery.parent_id, "test nursery must be a standalone root")
+        # account.tax.tax_group_id is NOT NULL in Odoo 19 and has no default group
+        # for a freshly-created standalone company, so give the nursery root its
+        # own group (check_company: a tax's group must belong to a parent_of the
+        # tax's company — the farm's group is not usable on a detached root).
+        nursery_tax_group = (
+            self.env["account.tax.group"]
+            .with_company(self.nursery)
+            .create({"name": "KeepBoth Nursery Taxes (test)", "company_id": self.nursery.id})
+        )
+        # account.tax.country_id is also NOT NULL in Odoo 19 and defaults from the
+        # company's account_fiscal_country_id, which is unset on a freshly-created
+        # standalone company (no chart installed). Reuse the farm tax's country —
+        # it satisfies the DB constraint and keeps both WV taxes in the same
+        # fiscal country, which is what the real detached topology looks like.
+        self.nursery_state = (
+            self.env["account.tax"]
+            .with_company(self.nursery)
+            .create(
+                {
+                    "name": "Nursery WV State Sales Tax 6% (test)",
+                    "amount": 6.0,
+                    "amount_type": "percent",
+                    "type_tax_use": "sale",
+                    "company_id": self.nursery.id,
+                    "tax_group_id": nursery_tax_group.id,
+                    "country_id": self.farm_state.country_id.id,
+                }
+            )
+        )
+
+        # The shared product: company-less, carrying BOTH roots' WV state taxes.
+        self.shared_product = self.env["product.product"].create(
+            {
+                "name": "Shared Fruit Tree (keep-both)",
+                "type": "consu",
+                "list_price": 100.0,
+                "company_id": False,
+                "taxes_id": [(6, 0, (self.farm_state | self.nursery_state).ids)],
+            }
+        )
+
+    def _order_for(self, company):
+        partner = self.env["res.partner"].create({"name": f"Customer {company.name}"})
+        return (
+            self.env["sale.order"]
+            .with_company(company)
+            .create(
+                {
+                    "partner_id": partner.id,
+                    "company_id": company.id,
+                    "order_line": [
+                        (0, 0, {"product_id": self.shared_product.id, "product_uom_qty": 1.0, "price_unit": 100.0})
+                    ],
+                }
+            )
+        )
+
+    def test_shared_taxes_filter_to_one_tax_per_order_company(self):
+        # The mechanism keep-both relies on: account.tax._filter_taxes_by_company
+        # returns the closest-company match, so each root sees exactly its own tax.
+        shared = self.shared_product.taxes_id
+        self.assertEqual(shared._filter_taxes_by_company(self.farm), self.farm_state)
+        self.assertEqual(shared._filter_taxes_by_company(self.nursery), self.nursery_state)
+
+    def test_farm_order_on_shared_product_is_taxed_farm_wv_6_percent(self):
+        order = self._order_for(self.farm)
+        line = order.order_line
+        self.assertEqual(line.tax_ids, self.farm_state, "farm order must resolve the FARM WV tax only")
+        self.assertAlmostEqual(line.price_tax, 6.0, places=2)
+        self.assertAlmostEqual(order.amount_total, 106.0, places=2)
+
+    def test_nursery_order_on_shared_product_is_taxed_nursery_wv_6_percent(self):
+        order = self._order_for(self.nursery)
+        line = order.order_line
+        self.assertEqual(line.tax_ids, self.nursery_state, "nursery order must resolve the NURSERY WV tax only")
+        self.assertAlmostEqual(line.price_tax, 6.0, places=2)
+        self.assertAlmostEqual(order.amount_total, 106.0, places=2)
+        # The farm's tax must never leak onto a nursery order (the 0%-or-wrong-rate risk).
+        self.assertNotIn(self.farm_state.id, line.tax_ids.ids)
+
+
+@tagged("post_install", "-at_install")
 class TestTaxCompanyIntegrity(GroveTaxFixtureMixin, TransactionCase):
     """GOL-2449 guard: no sale-able product may carry a tax owned by a DIFFERENT
     company (the prod defect where 52 nursery products carried company-1's demo
