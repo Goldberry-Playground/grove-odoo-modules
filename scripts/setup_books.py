@@ -186,24 +186,52 @@ def provider_repoint_plan(providers: list[dict], nursery_journals: dict, nursery
     return plan
 
 
-def product_tax_rebind_plan(templates: list[dict], state_tax_id: int, keep_tax_ids) -> list[dict]:
-    """Rebind sale templates onto the nursery WV state tax (GOL-4215, item 3).
+def product_tax_rebind_plan(
+    templates: list[dict], state_tax_id: int, keep_tax_ids, shared_state_tax_ids=()
+) -> list[dict]:
+    """Rebind sale templates onto the right WV state tax(es) (GOL-4215 item 3, GOL-4185).
 
-    Mirrors grove_headless.hooks._retrofit_products: the desired sale-tax set for a
-    template is the WV records it already carries that are still usable by the
-    nursery (``keep_tax_ids`` = the nursery-owned WV state + municipal tax ids),
-    plus the nursery state tax. A template whose set already equals that is left
-    alone, so a re-run is a no-op. ``templates`` rows carry ``id`` and the raw
-    ``taxes_id`` id list (sale taxes only — product.template.taxes_id excludes
-    purchase taxes, which live on supplier_taxes_id).
+    Mirrors grove_headless.hooks._retrofit_products. The desired sale-tax set
+    depends on who owns the template:
+
+    * **Company-owned** (``company_id`` set — the nursery's own products): the WV
+      records it already carries that are still usable by the nursery
+      (``keep_tax_ids`` = the nursery-owned WV state + municipal tax ids), plus the
+      nursery state tax. The farm's tax is no longer usable on a nursery order
+      once the nursery is a standalone root, so it is dropped.
+
+    * **Company-less / shared** (``company_id`` falsy — the orchard catalog, gift
+      cards, POS system products that ride BOTH a farm and a nursery order): carry
+      EVERY Grove root's WV state tax (``shared_state_tax_ids`` = the farm's and the
+      nursery's, GOL-4185 keep-both). Odoo filters a line's taxes to the order
+      company (``account.tax._filter_taxes_by_company`` walks the hierarchy and
+      returns the closest-company match), so a shared product carrying both is
+      charged 6% farm-WV on a farm order and 6% nursery-WV on a nursery order —
+      never 0%. Stripping the other root's WV tax (the old single-tax rebind) is
+      exactly the detach under-collection regression, and under AUTO_UPGRADE it is
+      order-dependent (whichever company's ``-u grove_headless`` ran last won).
+
+    Non-WV demo taxes (e.g. the stock 15%) are dropped from both. A template whose
+    set already equals the desired set is left alone, so a re-run is a no-op.
+    ``templates`` rows carry ``id``, ``company_id`` and the raw ``taxes_id`` id list
+    (sale taxes only — product.template.taxes_id excludes purchase taxes, which
+    live on supplier_taxes_id).
     """
     keep = set(keep_tax_ids) | {state_tax_id}
+    shared = set(shared_state_tax_ids) | {state_tax_id}
     plan = []
     for tmpl in templates:
         current = [t for t in (tmpl.get("taxes_id") or [])]
-        desired = [t for t in current if t in keep]
-        if state_tax_id not in desired:
-            desired.append(state_tax_id)
+        if tmpl.get("company_id"):
+            desired = [t for t in current if t in keep]
+            if state_tax_id not in desired:
+                desired.append(state_tax_id)
+        else:
+            # Shared product: keep both roots' WV state taxes, never strip one off.
+            desired = [t for t in current if t in keep or t in shared]
+            for tax_id in shared:
+                if tax_id not in desired:
+                    desired.append(tax_id)
         if set(desired) != set(current):
             plan.append({"template_id": tmpl["id"], "taxes_id": sorted(desired)})
     return plan
@@ -645,38 +673,62 @@ def _nursery_wv_tax_ids(models, uid, company_id):
     )
 
 
-def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
-    """Rebind nursery + company-less sale templates onto the nursery WV state tax.
+def _grove_wv_state_tax_ids(models, uid):
+    """Every Grove root's WV state 6% sale tax id (the farm's AND the nursery's).
 
-    GOL-4215 item 3. Once the nursery is a standalone root the farm's WV tax (and
-    any other foreign/demo sale tax) is no longer usable on a nursery order, so
-    every nursery-owned and company-less sale template is converged onto the
+    The keep-both set for company-less / shared products (GOL-4185). The farm's
+    tax lives on company 1 and the detached nursery's on company 3, so this is
+    searched company-wide (the script authenticates as an all-companies admin).
+    """
+    return call(
+        models,
+        uid,
+        "account.tax",
+        "search",
+        [[("name", "=", WV_STATE_NAME), ("type_tax_use", "=", "sale"), ("amount_type", "=", "percent")]],
+        {"context": {"active_test": False}},
+    )
+
+
+def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
+    """Rebind nursery + company-less sale templates onto the right WV state tax(es).
+
+    GOL-4215 item 3 + GOL-4185 keep-both. Once the nursery is a standalone root the
+    farm's WV tax (and any other foreign/demo sale tax) is no longer usable on a
+    nursery order, so every **nursery-owned** sale template is converged onto the
     nursery's own WV records — mirroring grove_headless.hooks._retrofit_products so
     the run-now path and the `-u grove_headless` upgrade agree.
 
-    Company-less templates stay company-less (shared); they are the nursery's
-    orchard catalog (tree species) and only ever meet nursery orders in practice,
-    and Odoo filters a line's taxes to the order company, so a company-less product
-    carrying only the nursery WV tax is correct for the nursery and harmless
-    elsewhere. See the issue for the full ruling.
+    **Company-less** templates stay company-less (shared) — the orchard catalog,
+    gift cards and POS system products that ride BOTH a farm and a nursery order.
+    They carry EVERY Grove root's WV state tax (the farm's AND the nursery's), not
+    just the nursery's: Odoo filters a line's taxes to the order company, so a
+    shared product with both is charged 6% farm-WV on a farm order and 6%
+    nursery-WV on a nursery order. Stripping the farm's tax (the old single-tax
+    rebind) left a farm sale of a shared product at 0% and was order-dependent
+    under AUTO_UPGRADE. See the issue for the full ruling.
     """
     if not state_id:
         print("  NOTE nursery WV state tax not resolved (dry-run); skipping product rebind")
         return
     keep_ids = _nursery_wv_tax_ids(models, uid, company_id)
+    shared_ids = _grove_wv_state_tax_ids(models, uid)
     templates = call(
         models,
         uid,
         "product.template",
         "search_read",
         [[("sale_ok", "=", True), ("company_id", "in", [company_id, False])]],
-        {"fields": ["id", "taxes_id"], "context": ctx(company_id, active_test=False)},
+        {"fields": ["id", "company_id", "taxes_id"], "context": ctx(company_id, active_test=False)},
     )
-    plan = product_tax_rebind_plan(templates, state_id, keep_ids)
+    plan = product_tax_rebind_plan(templates, state_id, keep_ids, shared_state_tax_ids=shared_ids)
     if not plan:
-        print(f"  SKIP product rebind - {len(templates)} sale template(s) already on the nursery WV tax")
+        print(f"  SKIP product rebind - {len(templates)} sale template(s) already on the right WV tax(es)")
         return
-    print(f"  REBIND {len(plan)} of {len(templates)} sale template(s) onto nursery WV tax {state_id}")
+    print(
+        f"  REBIND {len(plan)} of {len(templates)} sale template(s) "
+        f"(nursery-owned -> nursery WV {state_id}; shared -> WV states {sorted(set(shared_ids) | {state_id})})"
+    )
     for upd in plan:
         write_or_plan(
             models,

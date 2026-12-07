@@ -358,32 +358,71 @@ class TestWvTax(unittest.TestCase):
 
 
 class TestProductRebindPlan(unittest.TestCase):
-    """product_tax_rebind_plan: converge sale templates onto the nursery WV tax."""
+    """product_tax_rebind_plan: nursery-owned products converge onto the nursery WV
+    tax; company-less (shared) products carry BOTH roots' WV state taxes (GOL-4185
+    keep-both), so a farm order and a nursery order on the same shared product are
+    each taxed 6%."""
 
     STATE = 77  # the nursery's own WV state 6% tax
     MUNI = 78  # the nursery's own WV municipal 1% tax (kept, never bound)
+    FARM_STATE = 10  # the farm root's WV state 6% tax (another detached root's tax)
 
     def plan(self, templates):
-        return mod.product_tax_rebind_plan(templates, self.STATE, {self.MUNI})
+        return mod.product_tax_rebind_plan(
+            templates, self.STATE, {self.MUNI}, shared_state_tax_ids={self.FARM_STATE, self.STATE}
+        )
 
-    def test_already_on_nursery_state_is_noop(self):
-        self.assertEqual(self.plan([{"id": 1, "taxes_id": [self.STATE]}]), [])
+    # --- company-owned (nursery): converge onto the nursery's own WV records ---
+    def test_owned_already_on_nursery_state_is_noop(self):
+        self.assertEqual(self.plan([{"id": 1, "company_id": [3, "Nursery"], "taxes_id": [self.STATE]}]), [])
 
-    def test_farm_tax_replaced_with_nursery_state(self):
-        # Farm WV tax id 10 is no longer usable once the nursery is a root.
-        self.assertEqual(self.plan([{"id": 2, "taxes_id": [10]}]), [{"template_id": 2, "taxes_id": [self.STATE]}])
-
-    def test_kept_municipal_survives_and_state_is_added(self):
+    def test_owned_farm_tax_replaced_with_nursery_state(self):
+        # Farm WV tax id 10 is no longer usable on a nursery-owned product once the
+        # nursery is a root — dropped, nursery state added.
         self.assertEqual(
-            self.plan([{"id": 3, "taxes_id": [10, self.MUNI]}]),
+            self.plan([{"id": 2, "company_id": [3, "Nursery"], "taxes_id": [self.FARM_STATE]}]),
+            [{"template_id": 2, "taxes_id": [self.STATE]}],
+        )
+
+    def test_owned_kept_municipal_survives_and_state_is_added(self):
+        self.assertEqual(
+            self.plan([{"id": 3, "company_id": [3, "Nursery"], "taxes_id": [self.FARM_STATE, self.MUNI]}]),
             [{"template_id": 3, "taxes_id": sorted([self.MUNI, self.STATE])}],
         )
 
-    def test_demo_tax_is_stripped(self):
-        self.assertEqual(self.plan([{"id": 4, "taxes_id": [99]}]), [{"template_id": 4, "taxes_id": [self.STATE]}])
+    def test_owned_demo_tax_is_stripped(self):
+        self.assertEqual(
+            self.plan([{"id": 4, "company_id": [3, "Nursery"], "taxes_id": [99]}]),
+            [{"template_id": 4, "taxes_id": [self.STATE]}],
+        )
 
-    def test_company_less_with_no_sale_tax_gets_the_state_tax(self):
-        self.assertEqual(self.plan([{"id": 5, "taxes_id": []}]), [{"template_id": 5, "taxes_id": [self.STATE]}])
+    # --- company-less / shared: keep BOTH roots' WV state taxes ---
+    def test_shared_on_farm_tax_gains_nursery_state(self):
+        # The crux of GOL-4185: a shared product carrying only the farm tax must
+        # gain the nursery state tax (not have the farm tax stripped), so a farm
+        # order stays 6% and a nursery order is 6%.
+        self.assertEqual(
+            self.plan([{"id": 5, "company_id": False, "taxes_id": [self.FARM_STATE]}]),
+            [{"template_id": 5, "taxes_id": sorted([self.FARM_STATE, self.STATE])}],
+        )
+
+    def test_shared_with_both_states_is_noop(self):
+        self.assertEqual(
+            self.plan([{"id": 6, "company_id": False, "taxes_id": [self.FARM_STATE, self.STATE]}]),
+            [],
+        )
+
+    def test_shared_with_no_sale_tax_gets_both_states(self):
+        self.assertEqual(
+            self.plan([{"id": 7, "company_id": False, "taxes_id": []}]),
+            [{"template_id": 7, "taxes_id": sorted([self.FARM_STATE, self.STATE])}],
+        )
+
+    def test_shared_demo_tax_stripped_but_both_states_kept(self):
+        self.assertEqual(
+            self.plan([{"id": 8, "company_id": False, "taxes_id": [99, self.FARM_STATE]}]),
+            [{"template_id": 8, "taxes_id": sorted([self.FARM_STATE, self.STATE])}],
+        )
 
 
 class TestCompanyAccountPointers(unittest.TestCase):

@@ -220,18 +220,56 @@ def _get_company_wv_state_tax(env, company):
     return _ensure_company_wv_taxes(env, company)
 
 
+def _grove_wv_state_taxes(env):
+    """Every Grove hierarchy root's WV 6% state sale tax, company-wide.
+
+    The keep-both set for company-less (shared) products (GOL-4185). While the
+    three Grove businesses were one hierarchy this is a single shared root record,
+    but once a company is detached into its own root (At The Grove Nursery,
+    GOL-4185) each root owns its own WV state tax, and a shared product must carry
+    BOTH so Odoo's per-line company filter can pick the right one for any order
+    company. Searched under SUPERUSER so every company's record is visible
+    regardless of the active company.
+    """
+    return (
+        env["account.tax"]
+        .sudo()
+        .search(
+            [
+                ("name", "=", WV_STATE_NAME),
+                ("type_tax_use", "=", "sale"),
+                ("amount_type", "=", "percent"),
+            ]
+        )
+    )
+
+
 def _retrofit_products(env, company, state):
     """Strip wrong sale taxes from existing products and ensure the WV 6% state tax.
 
-    "Wrong" = any sale tax that is NOT a WV record accessible to this company.
-    That covers the prod defect two ways: the Odoo demo ``"15%"`` (a non-WV name,
-    stripped) and any tax owned by a company OUTSIDE this branch's hierarchy
-    (unusable here, stripped). A WV record owned by the company **or one of its
-    ancestors** is legitimately usable by a branch (check_company is ``parent_of``)
-    and is kept — so re-running is idempotent even though ``state`` may be the
-    shared root-company record. Products already carrying only such WV record(s)
-    are left untouched. Purchase taxes are never touched. Logged so the change is
-    auditable.
+    "Wrong" = any sale tax that is NOT a WV record this product may legitimately
+    carry. That covers the prod defect two ways: the Odoo demo ``"15%"`` (a non-WV
+    name, stripped) and any tax owned by a company this product's order can never
+    use (unusable, stripped). The desired set depends on ownership:
+
+    * **Company-owned**: a WV record owned by the company **or one of its
+      ancestors** is usable (check_company is ``parent_of``) and is kept, plus the
+      company's state tax. Re-running is idempotent even though ``state`` may be the
+      shared root record.
+
+    * **Company-less / shared**: the product rides orders of MORE than one company
+      (the orchard catalog, gift cards, POS system products), so it carries EVERY
+      Grove root's WV state tax (``_grove_wv_state_taxes``), not just this one's.
+      Odoo's ``account.tax._filter_taxes_by_company`` returns the closest-company
+      match per line, so a shared product with both the farm's and the detached
+      nursery's WV tax is charged 6% on a farm order AND 6% on a nursery order —
+      never 0% (GOL-4185 keep-both). We never strip another root's WV tax here, so
+      the two companies' ``-u grove_headless`` passes no longer fight over one
+      shared ``taxes_id`` (the old order-dependent regression). Existing WV records
+      (incl. the municipal, kept for the books) survive.
+
+    Products already carrying exactly the desired set are left untouched. Purchase
+    taxes are never touched. Logged so the change is auditable.
     """
     Template = env["product.template"].with_company(company)
     templates = Template.search(
@@ -241,11 +279,16 @@ def _retrofit_products(env, company, state):
         ]
     )
     accessible = _accessible_companies(company)
+    shared_states = _grove_wv_state_taxes(env)
     changed = 0
     for tmpl in templates:
         sale_taxes = tmpl.taxes_id
-        keep = sale_taxes.filtered(lambda t: t.name in WV_KEEP_NAMES and t.company_id in accessible)
-        desired = keep | state
+        if tmpl.company_id:
+            keep = sale_taxes.filtered(lambda t: t.name in WV_KEEP_NAMES and t.company_id in accessible)
+            desired = keep | state
+        else:
+            keep = sale_taxes.filtered(lambda t: t.name in WV_KEEP_NAMES)
+            desired = keep | shared_states | state
         if set(desired.ids) == set(sale_taxes.ids):
             continue  # already correct
         tmpl.taxes_id = [(6, 0, desired.ids)]
