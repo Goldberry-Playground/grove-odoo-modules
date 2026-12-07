@@ -1,6 +1,6 @@
 {
     "name": "Grove Operations",
-    "version": "19.0.1.0.0",
+    "version": "19.0.1.0.1",
     "category": "Project",
     "summary": "Aspects and builds as projects, worker/lead/owner roles, week approval, sweat-equity register",
     "author": "Gathering at the Grove",

@@ -36,6 +36,40 @@
         <field name="perm_unlink" eval="True"/>
     </record>
 
+    <!--
+      GOL-4212 (Iris): a worker implies hr_timesheet.group_hr_timesheet_user
+      (required for the group-gated project.task.is_timeoff_task field and the
+      OCA grid model — see grove_ops_groups.xml). That core group carries an
+      ACL (hr_timesheet access_account_analytic_user) granting WRITE on
+      account.analytic.account — read+write, no create/unlink — so a grove
+      worker inherited the right to edit the analytic accounts (cost centers).
+      A worker logs hours; they do not maintain the chart of analytic accounts.
+
+      ACLs OR across a user's groups, so that inherited write cannot be removed
+      by a narrower ACL. account.analytic.account carries NO group record rule
+      (only the global multi-company rule analytic.analytic_comp_rule), so this
+      is the FIRST write rule on the model for the grove worker chain and is the
+      sole group-level gate on it. We gate it exactly like the task_visibility
+      override below: a write is denied unless the user actually holds the
+      Analytic Accounting privilege. An owner-operator who maintains the books is
+      given analytic.group_analytic_accounting (the proper Odoo group) and passes;
+      a plain worker or lead does not and is blocked. Non-grove users never match
+      this rule's group, so real accountants are untouched.
+
+      perm_write only: read stays open (governed by the global multi-company
+      rule) so a worker still sees the cost center on their own timesheet.
+    -->
+    <record id="rule_worker_no_analytic_account_write" model="ir.rule">
+        <field name="name">Worker: no analytic-account edits</field>
+        <field name="model_id" ref="analytic.model_account_analytic_account"/>
+        <field name="groups" eval="[(4, ref('group_worker'))]"/>
+        <field name="domain_force">[(1, '=', 1)] if user.has_group('analytic.group_analytic_accounting') else [(0, '=', 1)]</field>
+        <field name="perm_read" eval="False"/>
+        <field name="perm_write" eval="True"/>
+        <field name="perm_create" eval="False"/>
+        <field name="perm_unlink" eval="False"/>
+    </record>
+
     <!-- Own tasks: a worker sees the tasks assigned to them, across all
          projects (s11.2). -->
     <record id="rule_worker_own_tasks" model="ir.rule">
