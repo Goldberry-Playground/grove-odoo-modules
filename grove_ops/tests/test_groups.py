@@ -110,6 +110,51 @@ class TestWorkerScope(TransactionCase):
         with self.assertRaises(AccessError):
             self.env["project.task"].with_user(self.worker).browse(self.other_task.id).read(["name"])
 
+    def test_worker_cannot_edit_an_analytic_account(self):
+        # GOL-4212: a worker implies hr_timesheet.group_hr_timesheet_user, whose
+        # core ACL grants WRITE on account.analytic.account. The rule
+        # rule_worker_no_analytic_account_write removes that for a worker who is
+        # not an Analytic Accounting user — a worker logs hours, they do not
+        # maintain the chart of cost centers.
+        with self.assertRaises(AccessError):
+            self.analytic.with_user(self.worker).write({"name": "Renamed by worker"})
+
+    def test_worker_can_still_read_an_analytic_account(self):
+        # Read stays open (perm_read=False on the write rule) so the cost center
+        # is still visible on the worker's own timesheet.
+        rows = self.analytic.with_user(self.worker).read(["name"])
+        self.assertEqual(rows[0]["name"], "Packing")
+
+    def test_analytic_accounting_user_keeps_write(self):
+        # The has_group gate: a grove user who also holds Analytic Accounting is
+        # unaffected. This proves the worker rule does not clobber a legitimate
+        # accountant/owner-operator who maintains the books.
+        accountant = (
+            self.env["res.users"]
+            .with_context(no_reset_password=True)
+            .create(
+                {
+                    "name": "Owen Owner",
+                    "login": "owen.owner@grove.test",
+                    "email": "owen.owner@grove.test",
+                    "company_id": self.company.id,
+                    "company_ids": [(6, 0, self.company.ids)],
+                    "group_ids": [
+                        (
+                            6,
+                            0,
+                            [
+                                self.env.ref("grove_ops.group_worker").id,
+                                self.env.ref("analytic.group_analytic_accounting").id,
+                            ],
+                        )
+                    ],
+                }
+            )
+        )
+        self.analytic.with_user(accountant).write({"name": "Renamed by accountant"})
+        self.assertEqual(self.analytic.name, "Renamed by accountant")
+
 
 @tagged("grove_ops", "post_install", "-at_install")
 class TestLeadAnalyticScope(TransactionCase):
