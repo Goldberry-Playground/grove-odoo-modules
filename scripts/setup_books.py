@@ -57,8 +57,34 @@ MERCH_INCOME_CODE = "4010"
 PLANT_WORDS = ("seed", "plant", "tree")
 MERCH_WORDS = ("merch", "shirt", "sticker", "pot")
 
-WV_TAX_NAME = "WV Sales Tax 6%"
-WV_TAX_AMOUNT = 6.0
+# WV sales tax. These names MUST match grove_headless.hooks (WV_STATE_NAME /
+# WV_MUNI_NAME) and the checkout lookup (grove_headless/hooks.py `_find`). A tax
+# created here under any other name is an orphan the checkout never matches, so
+# the first WV order fires a request-time Tax.create instead (GOL-4215, item 2 —
+# GOL-4184 shipped the wrong "WV Sales Tax 6%" string).
+WV_STATE_NAME = "WV State Sales Tax 6%"
+WV_MUNI_NAME = "WV Municipal Tax 1%"
+WV_STATE_AMOUNT = 6.0
+WV_MUNI_AMOUNT = 1.0
+# The tax group the nursery's WV taxes live under. A per-company group is created
+# so the group's company matches the tax's (Odoo's tax_group_id default would
+# otherwise find no company-3 group once the nursery is a standalone root).
+WV_TAX_GROUP_NAME = "WV Sales Tax"
+# WV records left on a product during the nursery rebind (mirrors
+# grove_headless.hooks.WV_KEEP_NAMES): the state + municipal names.
+WV_KEEP_NAMES = (WV_STATE_NAME, WV_MUNI_NAME)
+# res.company account pointers that a chart install fills, but that still resolve
+# to the farm (company 1) until the nursery owns its own chart. Rebound to the
+# company-3 account of the same code (GOL-4215, item 3 — the "B3 pointers").
+# Exactly the four the issue names: bank suspense, cash-difference gain/loss, and
+# internal transfer. (Field names verified against prod Odoo 19 res.company — the
+# outstanding receipts/payments accounts live on the journal there, not here.)
+COMPANY_ACCOUNT_POINTER_FIELDS = (
+    "account_journal_suspense_account_id",
+    "default_cash_difference_income_account_id",
+    "default_cash_difference_expense_account_id",
+    "transfer_account_id",
+)
 
 _JOURNAL_SPECS = {
     "farm": [
@@ -157,6 +183,29 @@ def provider_repoint_plan(providers: list[dict], nursery_journals: dict, nursery
         if _m2o_id(p.get("journal_id")) == target:
             continue
         plan.append({"provider_id": p["id"], "journal_id": target})
+    return plan
+
+
+def product_tax_rebind_plan(templates: list[dict], state_tax_id: int, keep_tax_ids) -> list[dict]:
+    """Rebind sale templates onto the nursery WV state tax (GOL-4215, item 3).
+
+    Mirrors grove_headless.hooks._retrofit_products: the desired sale-tax set for a
+    template is the WV records it already carries that are still usable by the
+    nursery (``keep_tax_ids`` = the nursery-owned WV state + municipal tax ids),
+    plus the nursery state tax. A template whose set already equals that is left
+    alone, so a re-run is a no-op. ``templates`` rows carry ``id`` and the raw
+    ``taxes_id`` id list (sale taxes only — product.template.taxes_id excludes
+    purchase taxes, which live on supplier_taxes_id).
+    """
+    keep = set(keep_tax_ids) | {state_tax_id}
+    plan = []
+    for tmpl in templates:
+        current = [t for t in (tmpl.get("taxes_id") or [])]
+        desired = [t for t in current if t in keep]
+        if state_tax_id not in desired:
+            desired.append(state_tax_id)
+        if set(desired) != set(current):
+            plan.append({"template_id": tmpl["id"], "taxes_id": sorted(desired)})
     return plan
 
 
@@ -489,32 +538,73 @@ def repoint_providers(models, uid, args, nursery_id, nursery_journals):
         )
 
 
-def ensure_wv_tax(models, uid, args, company_id):
-    """Create the WV 6% sales tax for a company if absent.
+def ensure_tax_group(models, uid, args, company_id):
+    """Find-or-create the nursery's own WV tax group, return its id (or None in dry-run).
 
-    The farm's WV tax lives on company 1; once the nursery is detached into its own
-    company it needs its own sales tax. Idempotent by (name, type_tax_use, company).
-    Assumes grove_schedule_f_setup has already run so the chart of accounts exists.
+    account.tax.group is company-scoped in Odoo 19 and account.tax requires one. A
+    newly-detached nursery root has no company-3 group, so Odoo's tax_group_id
+    default (first group of the company) would find nothing; create one explicitly
+    under the checkout-friendly name so the tax's group company matches the tax.
+    """
+    existing = find_one(
+        models,
+        uid,
+        "account.tax.group",
+        [("name", "=", WV_TAX_GROUP_NAME), ("company_id", "=", company_id)],
+        context=ctx(company_id, active_test=False),
+    )
+    if existing:
+        print(f"  SKIP tax group {WV_TAX_GROUP_NAME!r} - exists (id={existing})")
+        return existing
+    print(f"  CREATE tax group {WV_TAX_GROUP_NAME!r} for company {company_id}")
+    return write_or_plan(
+        models,
+        uid,
+        args.dry_run,
+        "account.tax.group",
+        "create",
+        [{"name": WV_TAX_GROUP_NAME, "company_id": company_id}],
+        {"context": ctx(company_id)},
+        f"tax group {WV_TAX_GROUP_NAME}",
+    )
+
+
+def _ensure_sale_tax(models, uid, args, company_id, name, amount, group_id):
+    """Find-or-create one WV sale tax (name/amount) owned by a company, return its id.
+
+    Idempotent by (name, type_tax_use=sale, company). The tax is created with the
+    company-3 tax group; invoice/refund repartition is left to Odoo's default,
+    which resolves against the company's own chart (never the farm's — company 1 is
+    no longer an ancestor once the nursery is a standalone root), so the tax
+    accounts are company-3 accounts. amount_type/type_tax_use/name match
+    grove_headless.hooks `_find` so the checkout reuses this record.
     """
     existing = find_one(
         models,
         uid,
         "account.tax",
-        [("name", "=", WV_TAX_NAME), ("type_tax_use", "=", "sale"), ("company_id", "=", company_id)],
+        [
+            ("name", "=", name),
+            ("type_tax_use", "=", "sale"),
+            ("amount_type", "=", "percent"),
+            ("company_id", "=", company_id),
+        ],
         context=ctx(company_id, active_test=False),
     )
     if existing:
-        print(f"  SKIP tax {WV_TAX_NAME!r} - exists (id={existing})")
-        return
+        print(f"  SKIP tax {name!r} - exists (id={existing})")
+        return existing
     vals = {
-        "name": WV_TAX_NAME,
+        "name": name,
         "type_tax_use": "sale",
         "amount_type": "percent",
-        "amount": WV_TAX_AMOUNT,
+        "amount": amount,
         "company_id": company_id,
     }
-    print(f"  CREATE tax {WV_TAX_NAME!r} ({WV_TAX_AMOUNT}% sale) for company {company_id}")
-    write_or_plan(
+    if group_id:
+        vals["tax_group_id"] = group_id
+    print(f"  CREATE tax {name!r} ({amount}% sale) for company {company_id}")
+    return write_or_plan(
         models,
         uid,
         args.dry_run,
@@ -522,8 +612,185 @@ def ensure_wv_tax(models, uid, args, company_id):
         "create",
         [vals],
         {"context": ctx(company_id)},
-        f"tax {WV_TAX_NAME}",
+        f"tax {name}",
     )
+
+
+def ensure_wv_tax(models, uid, args, company_id):
+    """Ensure the nursery owns its WV state (6%) and municipal (1%) sale taxes.
+
+    The farm's WV taxes live on company 1; once the nursery is detached into its own
+    root it needs its own, under the names grove_headless.hooks (and the checkout)
+    look up — so a WV order matches an existing tax and never fires a request-time
+    Tax.create. The state tax is bound as the default; the municipal is kept for the
+    books but never bound (mirrors the hooks policy). Returns the state tax id (or
+    None in dry-run / when it could not be resolved).
+    """
+    group_id = ensure_tax_group(models, uid, args, company_id)
+    state_id = _ensure_sale_tax(models, uid, args, company_id, WV_STATE_NAME, WV_STATE_AMOUNT, group_id)
+    # Municipal 1% is kept for the books (the farm carries it) but never bound.
+    _ensure_sale_tax(models, uid, args, company_id, WV_MUNI_NAME, WV_MUNI_AMOUNT, group_id)
+    return state_id
+
+
+def _nursery_wv_tax_ids(models, uid, company_id):
+    """The nursery-owned WV sale tax ids (state + municipal) — the rebind keep set."""
+    return call(
+        models,
+        uid,
+        "account.tax",
+        "search",
+        [[("name", "in", list(WV_KEEP_NAMES)), ("type_tax_use", "=", "sale"), ("company_id", "=", company_id)]],
+        {"context": {"active_test": False}},
+    )
+
+
+def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
+    """Rebind nursery + company-less sale templates onto the nursery WV state tax.
+
+    GOL-4215 item 3. Once the nursery is a standalone root the farm's WV tax (and
+    any other foreign/demo sale tax) is no longer usable on a nursery order, so
+    every nursery-owned and company-less sale template is converged onto the
+    nursery's own WV records — mirroring grove_headless.hooks._retrofit_products so
+    the run-now path and the `-u grove_headless` upgrade agree.
+
+    Company-less templates stay company-less (shared); they are the nursery's
+    orchard catalog (tree species) and only ever meet nursery orders in practice,
+    and Odoo filters a line's taxes to the order company, so a company-less product
+    carrying only the nursery WV tax is correct for the nursery and harmless
+    elsewhere. See the issue for the full ruling.
+    """
+    if not state_id:
+        print("  NOTE nursery WV state tax not resolved (dry-run); skipping product rebind")
+        return
+    keep_ids = _nursery_wv_tax_ids(models, uid, company_id)
+    templates = call(
+        models,
+        uid,
+        "product.template",
+        "search_read",
+        [[("sale_ok", "=", True), ("company_id", "in", [company_id, False])]],
+        {"fields": ["id", "taxes_id"], "context": ctx(company_id, active_test=False)},
+    )
+    plan = product_tax_rebind_plan(templates, state_id, keep_ids)
+    if not plan:
+        print(f"  SKIP product rebind - {len(templates)} sale template(s) already on the nursery WV tax")
+        return
+    print(f"  REBIND {len(plan)} of {len(templates)} sale template(s) onto nursery WV tax {state_id}")
+    for upd in plan:
+        write_or_plan(
+            models,
+            uid,
+            args.dry_run,
+            "product.template",
+            "write",
+            [[upd["template_id"]], {"taxes_id": [(6, 0, upd["taxes_id"])]}],
+            {"context": ctx(company_id)},
+            f"rebind template {upd['template_id']}",
+        )
+
+
+def set_nursery_default_sale_tax(models, uid, args, company_id, state_id):
+    """Point the nursery company + new-product default at its own WV state tax.
+
+    Sets res.company.account_sale_tax_id and the ir.default product.template.taxes_id
+    (the authoritative default for new products via UI/website/API) — the same two
+    bindings grove_headless.hooks.setup_wv_sales_tax makes.
+    """
+    if not state_id:
+        print("  NOTE nursery WV state tax not resolved (dry-run); skipping default sale tax")
+        return
+    cur = call(models, uid, "res.company", "read", [[company_id], ["account_sale_tax_id"]])
+    if cur and _m2o_id(cur[0].get("account_sale_tax_id")) == state_id:
+        print(f"  SKIP account_sale_tax_id - already tax {state_id}")
+    else:
+        print(f"  SET company {company_id} account_sale_tax_id -> {state_id}")
+        write_or_plan(
+            models,
+            uid,
+            args.dry_run,
+            "res.company",
+            "write",
+            [[company_id], {"account_sale_tax_id": state_id}],
+            label="nursery account_sale_tax_id",
+        )
+    existing = call(
+        models,
+        uid,
+        "ir.default",
+        "search_read",
+        [
+            [
+                ("field_id.model", "=", "product.template"),
+                ("field_id.name", "=", "taxes_id"),
+                ("company_id", "=", company_id),
+            ]
+        ],
+        {"fields": ["json_value"], "limit": 1},
+    )
+    if existing and existing[0].get("json_value") == str([state_id]):
+        print("  SKIP ir.default product.template.taxes_id - already set")
+        return
+    print(f"  SET ir.default product.template.taxes_id -> [{state_id}] (nursery)")
+    write_or_plan(
+        models,
+        uid,
+        args.dry_run,
+        "ir.default",
+        "set",
+        ["product.template", "taxes_id", [state_id]],
+        {"company_id": company_id},
+        "ir.default taxes_id nursery",
+    )
+
+
+def ensure_company_account_pointers(models, uid, args, company_id):
+    """Repoint the nursery's company-level account pointers off the farm's chart.
+
+    GOL-4215 item 3 (the "B3 pointers"): suspense, outstanding receipts/payments,
+    cash-difference gain/loss and internal transfer. A chart install fills these,
+    but any that still resolve to a farm (non-company-3) account are rebound to the
+    company-3 account of the same code. Idempotent: a pointer already on a
+    company-3 account, or whose company-3 twin is absent, is left alone.
+    """
+    rows = call(models, uid, "res.company", "read", [[company_id], list(COMPANY_ACCOUNT_POINTER_FIELDS)])
+    company = rows[0] if rows else {}
+    acct_ids = [_m2o_id(company.get(f)) for f in COMPANY_ACCOUNT_POINTER_FIELDS if company.get(f)]
+    if not acct_ids:
+        print("  NOTE no account pointers set on the nursery yet; nothing to repoint")
+        return
+    accts = call(
+        models,
+        uid,
+        "account.account",
+        "read",
+        [acct_ids, ["code", "company_ids"]],
+        {"context": ctx(company_id)},
+    )
+    by_id = {a["id"]: a for a in accts or []}
+    for field in COMPANY_ACCOUNT_POINTER_FIELDS:
+        aid = _m2o_id(company.get(field))
+        if not aid:
+            continue
+        acct = by_id.get(aid, {})
+        if company_id in (acct.get("company_ids") or []):
+            print(f"  SKIP {field} - already a company-{company_id} account (id={aid})")
+            continue
+        code = acct.get("code")
+        twin = account_by_code(models, uid, company_id, code) if code else None
+        if not twin:
+            print(f"  NOTE {field} -> non-nursery account {aid} (code {code!r}); no company-{company_id} twin, leaving")
+            continue
+        print(f"  REPOINT {field} -> company-{company_id} account {twin} (code {code})")
+        write_or_plan(
+            models,
+            uid,
+            args.dry_run,
+            "res.company",
+            "write",
+            [[company_id], {field: twin}],
+            label=f"company pointer {field}",
+        )
 
 
 def ensure_agent_user(models, uid, args, companies):
@@ -656,10 +923,17 @@ def run(models, uid, args):
         print(f"\n== Category defaults ({key}) ==")
         set_category_defaults(models, uid, args, key, companies[key])
     if "nursery" in companies:
-        print("\n== Payment providers ==")
-        repoint_providers(models, uid, args, companies["nursery"], journals["nursery"])
+        nursery_id = companies["nursery"]
+        print("\n== Company account pointers (nursery) ==")
+        ensure_company_account_pointers(models, uid, args, nursery_id)
         print("\n== WV sales tax (nursery) ==")
-        ensure_wv_tax(models, uid, args, companies["nursery"])
+        state_id = ensure_wv_tax(models, uid, args, nursery_id)
+        print("\n== Default sale tax (nursery) ==")
+        set_nursery_default_sale_tax(models, uid, args, nursery_id, state_id)
+        print("\n== Product tax rebind (nursery) ==")
+        rebind_nursery_product_taxes(models, uid, args, nursery_id, state_id)
+        print("\n== Payment providers ==")
+        repoint_providers(models, uid, args, nursery_id, journals["nursery"])
     print("\n== Grove Agents user ==")
     ensure_agent_user(models, uid, args, companies)
     print("\n(review_threshold left unchanged)")

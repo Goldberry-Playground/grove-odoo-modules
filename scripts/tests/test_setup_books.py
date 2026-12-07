@@ -300,42 +300,90 @@ class TestCompanyFilter(unittest.TestCase):
 
 
 class TestWvTax(unittest.TestCase):
-    def _run_ensure(self, existing, dry_run=False):
+    def _run_ensure(self, existing_tax=None, existing_group=None, dry_run=False):
         seen = []
+        counter = {"id": 1000}
 
         def fake_call(models, uid, model, method, args, kwargs=None):
             seen.append((model, method, args))
             if model == "account.tax" and method == "search":
-                return [existing] if existing else []
+                return [existing_tax] if existing_tax else []
+            if model == "account.tax.group" and method == "search":
+                return [existing_group] if existing_group else []
+            if method == "create":
+                counter["id"] += 1
+                return counter["id"]
             return None
 
         orig = mod.call
         mod.call = fake_call
         try:
             args = mod.parse_args(["--dry-run"] if dry_run else [])
-            mod.ensure_wv_tax(object(), 1, args, 3)
+            state_id = mod.ensure_wv_tax(object(), 1, args, 3)
         finally:
             mod.call = orig
-        return seen
+        return seen, state_id
 
-    def test_creates_when_absent(self):
-        seen = self._run_ensure(existing=None)
-        creates = [a for m, meth, a in seen if m == "account.tax" and meth == "create"]
-        self.assertEqual(len(creates), 1)
-        vals = creates[0][0]
-        self.assertEqual(vals["name"], "WV Sales Tax 6%")
-        self.assertEqual(vals["type_tax_use"], "sale")
-        self.assertEqual(vals["amount_type"], "percent")
-        self.assertEqual(vals["amount"], 6.0)
-        self.assertEqual(vals["company_id"], 3)
+    def test_state_name_matches_the_checkout_lookup(self):
+        # The crux of GOL-4215 item 2: grove_headless/hooks.py `_find` looks up this
+        # exact name, so the tax setup_books creates must carry it (not the GOL-4184
+        # "WV Sales Tax 6%" orphan) or a request-time Tax.create fires at checkout.
+        self.assertEqual(mod.WV_STATE_NAME, "WV State Sales Tax 6%")
+        self.assertEqual(mod.WV_MUNI_NAME, "WV Municipal Tax 1%")
+
+    def test_creates_group_state_and_municipal(self):
+        seen, state_id = self._run_ensure()
+        self.assertTrue(any(m == "account.tax.group" and meth == "create" for m, meth, _ in seen))
+        tax_vals = [a[0] for m, meth, a in seen if m == "account.tax" and meth == "create"]
+        self.assertEqual([v["name"] for v in tax_vals], ["WV State Sales Tax 6%", "WV Municipal Tax 1%"])
+        state = tax_vals[0]
+        self.assertEqual(state["type_tax_use"], "sale")
+        self.assertEqual(state["amount_type"], "percent")
+        self.assertEqual(state["amount"], 6.0)
+        self.assertEqual(state["company_id"], 3)
+        # The created company-3 group is wired onto the taxes (not an inherited one).
+        self.assertIn("tax_group_id", state)
+        # Fake create ids: 1001 group, 1002 state tax, 1003 municipal. ensure_wv_tax
+        # returns the state tax id so the caller can bind products + the default.
+        self.assertEqual(state_id, 1002)
 
     def test_skips_when_present(self):
-        seen = self._run_ensure(existing=55)
-        self.assertNotIn("create", [meth for m, meth, _ in seen if m == "account.tax"])
+        seen, state_id = self._run_ensure(existing_tax=55, existing_group=7)
+        self.assertNotIn("create", [meth for m, meth, _ in seen if m in ("account.tax", "account.tax.group")])
+        self.assertEqual(state_id, 55)
 
     def test_dry_run_plans_no_create(self):
-        seen = self._run_ensure(existing=None, dry_run=True)
-        self.assertNotIn("create", [meth for m, meth, _ in seen if m == "account.tax"])
+        seen, _ = self._run_ensure(dry_run=True)
+        self.assertEqual([meth for _, meth, _ in seen if meth == "create"], [])
+
+
+class TestProductRebindPlan(unittest.TestCase):
+    """product_tax_rebind_plan: converge sale templates onto the nursery WV tax."""
+
+    STATE = 77  # the nursery's own WV state 6% tax
+    MUNI = 78  # the nursery's own WV municipal 1% tax (kept, never bound)
+
+    def plan(self, templates):
+        return mod.product_tax_rebind_plan(templates, self.STATE, {self.MUNI})
+
+    def test_already_on_nursery_state_is_noop(self):
+        self.assertEqual(self.plan([{"id": 1, "taxes_id": [self.STATE]}]), [])
+
+    def test_farm_tax_replaced_with_nursery_state(self):
+        # Farm WV tax id 10 is no longer usable once the nursery is a root.
+        self.assertEqual(self.plan([{"id": 2, "taxes_id": [10]}]), [{"template_id": 2, "taxes_id": [self.STATE]}])
+
+    def test_kept_municipal_survives_and_state_is_added(self):
+        self.assertEqual(
+            self.plan([{"id": 3, "taxes_id": [10, self.MUNI]}]),
+            [{"template_id": 3, "taxes_id": sorted([self.MUNI, self.STATE])}],
+        )
+
+    def test_demo_tax_is_stripped(self):
+        self.assertEqual(self.plan([{"id": 4, "taxes_id": [99]}]), [{"template_id": 4, "taxes_id": [self.STATE]}])
+
+    def test_company_less_with_no_sale_tax_gets_the_state_tax(self):
+        self.assertEqual(self.plan([{"id": 5, "taxes_id": []}]), [{"template_id": 5, "taxes_id": [self.STATE]}])
 
 
 class TestAgentUser(unittest.TestCase):
