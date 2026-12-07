@@ -135,6 +135,15 @@ class TestSharedProductKeepBothTax(GroveTaxFixtureMixin, TransactionCase):
             {"name": "KeepBoth Nursery (test)", "currency_id": self.farm.currency_id.id}
         )
         self.assertFalse(self.nursery.parent_id, "test nursery must be a standalone root")
+        # account.tax.tax_group_id is NOT NULL in Odoo 19 and has no default group
+        # for a freshly-created standalone company, so give the nursery root its
+        # own group (check_company: a tax's group must belong to a parent_of the
+        # tax's company — the farm's group is not usable on a detached root).
+        nursery_tax_group = (
+            self.env["account.tax.group"]
+            .with_company(self.nursery)
+            .create({"name": "KeepBoth Nursery Taxes (test)", "company_id": self.nursery.id})
+        )
         self.nursery_state = (
             self.env["account.tax"]
             .with_company(self.nursery)
@@ -145,6 +154,7 @@ class TestSharedProductKeepBothTax(GroveTaxFixtureMixin, TransactionCase):
                     "amount_type": "percent",
                     "type_tax_use": "sale",
                     "company_id": self.nursery.id,
+                    "tax_group_id": nursery_tax_group.id,
                 }
             )
         )
