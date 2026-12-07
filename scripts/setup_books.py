@@ -744,6 +744,28 @@ def set_nursery_default_sale_tax(models, uid, args, company_id, state_id):
     )
 
 
+def _farm_first_ctx(models, uid, company_id):
+    """A read context that can see the accounts the nursery's pointers still hold.
+
+    Until this step rebinds them, the nursery's pointer fields reference farm
+    (company 1) accounts. Reading those under ``allowed_company_ids=[nursery]`` is
+    broken two ways in Odoo 19: the ``account.account`` company rule denies a farm
+    account the nursery can no longer reach (an AccessError over RPC), and ``code``
+    is computed from ``code_store`` at ``env.company.root_id`` — once the nursery is
+    its own root that store has no farm entry, so ``code`` reads back empty. Putting
+    the farm first makes it ``env.company`` (root = farm) so the rule passes and the
+    farm account codes resolve, while the nursery stays in the set so an
+    already-rebound company-3 pointer account still reads (its ``company_ids`` tells
+    us to skip it before ``code`` is ever needed). Farm first, nursery kept, deduped.
+    """
+    farm_id = find_one(models, uid, "res.company", [("name", "=", COMPANY_NAMES["farm"])])
+    allowed = []
+    for cid in (farm_id, company_id):
+        if cid and cid not in allowed:
+            allowed.append(cid)
+    return {"allowed_company_ids": allowed or [company_id]}
+
+
 def ensure_company_account_pointers(models, uid, args, company_id):
     """Repoint the nursery's company-level account pointers off the farm's chart.
 
@@ -765,7 +787,7 @@ def ensure_company_account_pointers(models, uid, args, company_id):
         "account.account",
         "read",
         [acct_ids, ["code", "company_ids"]],
-        {"context": ctx(company_id)},
+        {"context": _farm_first_ctx(models, uid, company_id)},
     )
     by_id = {a["id"]: a for a in accts or []}
     for field in COMPANY_ACCOUNT_POINTER_FIELDS:
