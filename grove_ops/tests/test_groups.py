@@ -22,7 +22,7 @@ class TestWorkerScope(TransactionCase):
                     "email": "pat.worker@grove.test",
                     "company_id": cls.company.id,
                     "company_ids": [(6, 0, cls.company.ids)],
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
                 }
             )
         )
@@ -37,7 +37,7 @@ class TestWorkerScope(TransactionCase):
                     "name": "Sam Other",
                     "login": "sam.other@grove.test",
                     "email": "sam.other@grove.test",
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
                 }
             )
         )
@@ -102,3 +102,85 @@ class TestWorkerScope(TransactionCase):
         visible = self.env["project.task"].with_user(self.worker).search([])
         self.assertIn(self.my_task, visible)
         self.assertNotIn(self.other_task, visible)
+
+    def test_worker_cannot_read_another_task_directly(self):
+        # GOL-4207: a search filters silently, but a direct read of a known id is
+        # the real leak test — before the task_visibility_rule override, the
+        # employees/portal project default let any internal user read it.
+        with self.assertRaises(AccessError):
+            self.env["project.task"].with_user(self.worker).browse(self.other_task.id).read(["name"])
+
+
+@tagged("grove_ops", "post_install", "-at_install")
+class TestLeadAnalyticScope(TransactionCase):
+    """GOL-4207: the lead's analytic-line rule covers timesheet lines only, not
+    the whole of account.analytic.line (which includes accounting cost/revenue
+    postings). A lead approves hours, not the books."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.company = cls.env.ref("base.main_company")
+        cls.lead = (
+            cls.env["res.users"]
+            .with_context(no_reset_password=True)
+            .create(
+                {
+                    "name": "Lee Lead",
+                    "login": "lee.lead@grove.test",
+                    "email": "lee.lead@grove.test",
+                    "company_id": cls.company.id,
+                    "company_ids": [(6, 0, cls.company.ids)],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
+                }
+            )
+        )
+        cls.lead_employee = cls.env["hr.employee"].create(
+            {"name": "Lee Lead", "user_id": cls.lead.id, "company_id": cls.company.id}
+        )
+        plan = cls.env["account.analytic.plan"].search([], limit=1) or cls.env["account.analytic.plan"].create(
+            {"name": "Default"}
+        )
+        cls.analytic = cls.env["account.analytic.account"].create({"name": "Packing", "plan_id": plan.id})
+        cls.project = cls.env["project.project"].create(
+            {"name": "Order packing", "account_id": cls.analytic.id, "company_id": cls.company.id}
+        )
+        cls.task = cls.env["project.task"].create({"name": "Pack Tuesday", "project_id": cls.project.id})
+        # A pure accounting analytic line: no project, so not a timesheet. Created
+        # as superuser so user_id does not default to the lead (which would let
+        # the worker-level own-row rule reach it and mask the scope under test).
+        cls.accounting_line = cls.env["account.analytic.line"].create(
+            {"name": "Depreciation", "account_id": cls.analytic.id, "amount": -42.0}
+        )
+
+    def test_lead_can_edit_a_timesheet_line(self):
+        line = (
+            self.env["account.analytic.line"]
+            .with_user(self.lead)
+            .create(
+                {
+                    "name": "Packing",
+                    "account_id": self.analytic.id,
+                    "project_id": self.project.id,
+                    "task_id": self.task.id,
+                    "employee_id": self.lead_employee.id,
+                    "unit_amount": 2.0,
+                }
+            )
+        )
+        line.unit_amount = 3.0
+        self.assertEqual(line.unit_amount, 3.0)
+
+    def test_lead_cannot_write_a_non_timesheet_line(self):
+        with self.assertRaises(AccessError):
+            self.env["account.analytic.line"].with_user(self.lead).browse(self.accounting_line.id).write(
+                {"amount": -1.0}
+            )
+
+    def test_lead_cannot_unlink_a_non_timesheet_line(self):
+        with self.assertRaises(AccessError):
+            self.env["account.analytic.line"].with_user(self.lead).browse(self.accounting_line.id).unlink()
+
+    def test_lead_cannot_even_read_a_non_timesheet_line(self):
+        visible = self.env["account.analytic.line"].with_user(self.lead).search([])
+        self.assertNotIn(self.accounting_line, visible)

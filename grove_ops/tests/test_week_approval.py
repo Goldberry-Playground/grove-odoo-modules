@@ -25,7 +25,7 @@ class TestWeekApproval(TransactionCase):
                     "email": "owner.oak@grove.test",
                     "company_id": cls.company.id,
                     "company_ids": [(6, 0, cls.company.ids)],
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_worker").id])],
                 }
             )
         )
@@ -42,7 +42,7 @@ class TestWeekApproval(TransactionCase):
                     "email": "lead.linden@grove.test",
                     "company_id": cls.company.id,
                     "company_ids": [(6, 0, cls.company.ids)],
-                    "groups_id": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
+                    "group_ids": [(6, 0, [cls.env.ref("grove_ops.group_lead").id])],
                 }
             )
         )

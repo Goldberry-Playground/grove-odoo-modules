@@ -1,9 +1,10 @@
 """project.milestone -> calendar.event bridge (GOL-4075).
 
 Odoo-runtime TransactionCase (runs under the install-smoke-test, not pytest).
-grove_ops is NOT installed here, so these exercise the sprint-by-name path (the
-"Grove Odoo" project) and plain non-publishable projects; the grove_is_build
-branch is a defensive field read covered by the publishability helper.
+These primarily exercise the sprint-by-name path (the "Grove Odoo" project) and
+plain non-publishable projects. grove_ops (which adds grove_is_build) may or may
+not be co-installed depending on the install set, so the publishability helper
+reads that field defensively; its test covers both the present and absent case.
 """
 
 from datetime import date
@@ -108,9 +109,17 @@ class MilestoneCalendarCase(TransactionCase):
         self.assertFalse(self._events_for(milestone))
 
     def test_publishable_helper_reads_grove_is_build_defensively(self):
-        # grove_ops is not installed, so the field is absent; the helper must
-        # not raise and must fall through to the sprint-name check.
-        self.assertNotIn("grove_is_build", self.Project._fields)
+        # The helper must work whether or not grove_ops (which adds
+        # grove_is_build) is installed. In the combined install-smoke DB the
+        # field is present; in a grove_calendar-only install it is absent.
+        # Either way a non-build, non-sprint project is not publishable, a named
+        # sprint is, and an empty recordset is not — the defensive _fields.get
+        # guard must never raise.
         self.assertFalse(self.Milestone._grove_project_is_calendar_publishable(self.other))
         self.assertTrue(self.Milestone._grove_project_is_calendar_publishable(self.sprint))
         self.assertFalse(self.Milestone._grove_project_is_calendar_publishable(self.Project.browse()))
+        # When grove_ops is present, a build project is publishable by flag, not
+        # by name — exercise that branch too.
+        if "grove_is_build" in self.Project._fields:
+            self.other.grove_is_build = True
+            self.assertTrue(self.Milestone._grove_project_is_calendar_publishable(self.other))

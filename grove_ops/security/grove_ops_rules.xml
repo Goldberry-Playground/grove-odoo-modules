@@ -11,6 +11,16 @@
       ir.model.access.csv), so for a lead the own-row rule is OR'd with an
       unrestricted grant and the lead sees the whole crew. A plain worker, in
       only group_worker, is held to their own rows.
+
+      GOL-4207 caveat: ir.rule groups combine by OR, so a worker's own-row rule
+      cannot *narrow* a wider rule that another of the worker's groups carries.
+      base.group_user (which every worker implies) ships project's own
+      task_visibility_rule, which opens EVERY task of an employees/portal project
+      (the default) to all internal users — so own_tasks was OR'd with "all
+      employee-visible tasks" and the worker saw the whole board. The override at
+      the foot of this file is the only fix that respects OR-semantics: it tightens
+      that base rule for a grove-worker-only user instead of adding a rule we'd
+      hope wins.
     -->
 
     <!-- Own timesheets / analytic lines: a worker sees and edits only hours
@@ -104,11 +114,20 @@
       their own. Leads approve any week except their own (the non-self-approval
       guard lives in Python, models/hr_timesheet_sheet.py, not here).
     -->
+    <!--
+      GOL-4207: the old domain was [(1,'=',1)] — "every analytic line", which on
+      account.analytic.line means ACCOUNTING lines too (cost/revenue postings),
+      not just timesheets. A lead approves the crew's *hours*, not the books, so
+      scope this to timesheet lines (project_id set — a timesheet line always
+      carries a project; a pure accounting line does not) and to the lead's
+      allowed companies. company_ids is the eval-time allowed-company set; +[False]
+      keeps company-less lines reachable, mirroring Odoo's own multi-company rules.
+    -->
     <record id="rule_lead_all_timesheets" model="ir.rule">
         <field name="name">Lead: crew timesheets</field>
         <field name="model_id" ref="analytic.model_account_analytic_line"/>
         <field name="groups" eval="[(4, ref('group_lead'))]"/>
-        <field name="domain_force">[(1, '=', 1)]</field>
+        <field name="domain_force">['&amp;', ('project_id', '!=', False), ('company_id', 'in', company_ids + [False])]</field>
         <field name="perm_read" eval="True"/>
         <field name="perm_write" eval="True"/>
         <field name="perm_create" eval="True"/>
@@ -133,5 +152,47 @@
         <field name="perm_write" eval="True"/>
         <field name="perm_create" eval="True"/>
         <field name="perm_unlink" eval="False"/>
+    </record>
+
+    <!--
+      GOL-4207: close the worker task-read leak by tightening project's own
+      base.group_user rule (see the OR-semantics note in the header). We keep the
+      stock rule's exact structure and flip ONE leaf: the list fed to
+      `privacy_visibility in (...)`. For a grove-worker-only user (grove worker and
+      NOT a project app user) that list becomes [] — so the "all employee/portal
+      tasks" branch is dead and the worker is held to tasks they're assigned to or
+      follow (OR'd with rule_worker_own_tasks = own). Everyone else gets the list
+      ['employees', 'portal'] verbatim — identical to stock, zero behavior change.
+
+      - The gate uses has_group: a lead/owner is a grove worker by implication, so
+        this tightens their base rule too, but rule_lead_all_tasks OR's the whole
+        board back in — leads/owners still see every task.
+      - The 7 Phase-1 users keep project.group_project_user, so the gate is False
+        for them and they keep the stock domain until Phase 2 reassigns roles.
+      - Uninstall-safe: Odoo 19 has_group returns False (never raises) for an
+        unknown xmlid, so if grove_ops is removed the gate collapses to False and
+        every user falls back to the stock ['employees','portal'] domain.
+      - noupdate=1: written once at install, not re-applied on upgrade.
+
+      Scope note: project.project read is NOT tightened here (base.group_user's
+      project_public_members_rule still lets a worker see project names). The audit
+      flagged tasks and hours — hours are scoped by rule_worker_own_timesheet; a
+      worker seeing project titles is out of scope for this train.
+    -->
+    <record id="project.task_visibility_rule" model="ir.rule">
+        <field name="domain_force">[
+            '|',
+                '&amp;',
+                    ('project_id', '!=', False),
+                    '|',
+                        ('project_id.privacy_visibility', 'in',
+                            ([] if (user.has_group('grove_ops.group_worker')
+                                    and not user.has_group('project.group_project_user'))
+                             else ['employees', 'portal'])),
+                        ('project_id.message_partner_ids', 'in', [user.partner_id.id]),
+                '|',
+                    ('message_partner_ids', 'in', [user.partner_id.id]),
+                    ('user_ids', 'in', user.id)
+        ]</field>
     </record>
 </odoo>

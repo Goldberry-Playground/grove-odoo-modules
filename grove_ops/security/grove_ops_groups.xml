@@ -2,17 +2,43 @@
 <odoo noupdate="1">
     <!--
       Task 6 (GOL-4018, s11.2): the three farm-ops roles, designed rather than
-      defaulted. Worker < Lead < Owner, each implying the one below. They imply
-      ONLY base.group_user, so a member's access to tasks, hours, time off and
-      the transfers they pack comes solely from the grove record rules in
-      grove_ops_rules.xml — never from the broad project/timesheet app groups.
-      That is what keeps the worker scope tight (no accounting, no sales, no
-      other people's hours): absent the app groups, those models are simply out
-      of reach unless a grove rule opens a scoped row.
+      defaulted. Worker < Lead < Owner, each implying the one below.
+
+      A worker implies base.group_user AND hr_timesheet.group_hr_timesheet_user.
+      The timesheet-user group is required, not a convenience: a worker who logs
+      hours is a timesheet user by definition. Without it the OCA/Odoo timesheet
+      stack is unreachable in ways that break the core "log my own hours" flow —
+      the group-gated project.task field is_timeoff_task (read by
+      account.analytic.line._check_can_create on every line create) and the OCA
+      hr_timesheet.sheet.new.analytic.line grid model (touched by the sheet
+      write path) are both granted only to group_hr_timesheet_user.
+
+      Crucially this does NOT widen the scope the audit flagged:
+        * group_hr_timesheet_user implies ONLY base.group_user — NOT
+          project.group_project_user — so the task-visibility tightening in
+          grove_ops_rules.xml (which keys off NOT having the project app group)
+          stays in force and a plain worker still sees only their own tasks.
+        * its account.analytic.line rule (timesheet_line_rule_user) is
+          own-scoped (user_id = me, ANDed), so it ORs with our own-hours rule
+          without exposing anyone else's hours.
+      Everything beyond timesheets — tasks, the transfers they pack, the weeks
+      they can edit — is still gated solely by the grove record rules in
+      grove_ops_rules.xml, never by the broad project/timesheet-approver app
+      groups. That is what keeps the worker scope tight (no accounting, no
+      sales, no other people's tasks or hours).
 
       Installing these groups assigns NOBODY. The seven existing users keep
       their current rights until Phase 2 assigns each a role from a list Josh
       signs off on (s11.2), so nobody loses access as a side effect of install.
+    -->
+    <!--
+      Odoo 19 dropped res.groups.category_id: groups now hang off a
+      res.groups.privilege, and the privilege (not the group) carries the
+      ir.module.category that places the roles under their own heading in the
+      Settings > Users access-rights matrix. Keep the module category so the
+      heading reads "Grove Operations", point a privilege at it, and reference
+      that privilege from each group. (grove_schedule_f/security/groups.xml uses
+      the same privilege shape.)
     -->
     <record id="module_category_grove_ops" model="ir.module.category">
         <field name="name">Grove Operations</field>
@@ -20,23 +46,28 @@
         <field name="sequence">90</field>
     </record>
 
+    <record id="privilege_grove_ops" model="res.groups.privilege">
+        <field name="name">Grove Operations</field>
+        <field name="category_id" ref="module_category_grove_ops"/>
+    </record>
+
     <record id="group_worker" model="res.groups">
         <field name="name">Worker</field>
-        <field name="category_id" ref="module_category_grove_ops"/>
-        <field name="implied_ids" eval="[(4, ref('base.group_user'))]"/>
+        <field name="privilege_id" ref="privilege_grove_ops"/>
+        <field name="implied_ids" eval="[(4, ref('base.group_user')), (4, ref('hr_timesheet.group_hr_timesheet_user'))]"/>
         <field name="comment">Own tasks, own hours, own time off, and the transfers they pack. No accounting, no sales orders or prices, no other people's hours.</field>
     </record>
 
     <record id="group_lead" model="res.groups">
         <field name="name">Lead</field>
-        <field name="category_id" ref="module_category_grove_ops"/>
+        <field name="privilege_id" ref="privilege_grove_ops"/>
         <field name="implied_ids" eval="[(4, ref('group_worker'))]"/>
         <field name="comment">Everything a worker sees, plus the crew's tasks and hours, the planner, and approval of the week and time off. Every owner-operator is a lead.</field>
     </record>
 
     <record id="group_owner" model="res.groups">
         <field name="name">Owner</field>
-        <field name="category_id" ref="module_category_grove_ops"/>
+        <field name="privilege_id" ref="privilege_grove_ops"/>
         <field name="implied_ids" eval="[(4, ref('group_lead'))]"/>
         <field name="comment">Everything a lead sees. Owner-operators also hold the standard Odoo admin rights, assigned separately.</field>
     </record>
