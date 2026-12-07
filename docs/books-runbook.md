@@ -22,6 +22,8 @@ Run in this order. Josh runs these from his own terminal.
 
 `setup_books.py` takes `--company {farm,nursery,all}` (default `all`). `--company farm` skips the nursery preflight and every nursery-only step (nursery journals, the Stripe provider repoint, the nursery WV sales tax), so the farm can be bootstrapped while the nursery is still a branch. `--company nursery` runs only the nursery side. `all` runs both and needs the nursery already detached.
 
+The nursery side (GOL-4215) does the full books-correctness bootstrap in one pass: it repoints the nursery's company account pointers (bank suspense, cash-difference gain/loss, internal transfer) onto company-3 accounts if a chart install left any on the farm's; creates the nursery's own `WV Sales Tax` tax group and its own `WV State Sales Tax 6%` (+ `WV Municipal Tax 1%`) taxes under the exact names the checkout looks up; binds the state tax as the company default sale tax and the new-product default; rebinds every nursery-owned and company-less sale template onto the nursery WV tax; and repoints the nursery Stripe provider (24) to the company-3 `STRP` journal. Company-less templates (the orchard catalog — tree species) stay company-less by design: Odoo filters an order line's taxes to the order's company, so a company-less product carrying only the nursery WV tax is correct for the nursery and harmless elsewhere.
+
 Check the plan for the bootstrap without writing anything. Farm only (the only form that works on prod before the Train #7 promote):
 
 ```bash
