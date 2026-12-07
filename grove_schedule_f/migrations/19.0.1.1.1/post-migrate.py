@@ -36,6 +36,4 @@ def migrate(cr, version):
           AND branch.parent_id IS DISTINCT FROM farm.id
         """
     )
-    _logger.info(
-        "grove_schedule_f GOL-4185: re-attached %d woodworking company row(s) to the farm", cr.rowcount
-    )
+    _logger.info("grove_schedule_f GOL-4185: re-attached %d woodworking company row(s) to the farm", cr.rowcount)
