@@ -1,6 +1,6 @@
 {
     "name": "Grove Schedule F Books",
-    "version": "19.0.1.1.1",
+    "version": "19.0.1.1.2",
     "category": "Accounting",
     "summary": "Schedule F accounts, enterprise tagging, agent proposals, cash-basis report, month mirror",
     "author": "Gathering at the Grove",

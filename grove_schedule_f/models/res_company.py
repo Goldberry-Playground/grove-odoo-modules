@@ -206,35 +206,43 @@ class ResCompany(models.Model):
         Returns ``{accounts_created, company_fields_repointed, partner_defaults_repointed}``.
         """
         self.ensure_one()
+        # This clones the FARM's technical accounts into company-local twins and repoints
+        # this (now-standalone) company's own defaults — an inherently cross-company,
+        # privileged provisioning step. Run it sudo so a normal operator can execute it:
+        # setup_books drives this with the detached company as the ONLY allowed company
+        # (allowed_company_ids=[self.id]), under which the account.account record rule
+        # blocks reading the farm source accounts and raises AccessError. The unit tests
+        # run as superuser, so they never exercised that path (GOL-4239 rehearsal).
+        company = self.sudo()
         created = 0
         company_vals = {}
         for fname in DETACHED_TECHNICAL_COMPANY_FIELDS:
-            if fname not in self._fields:
+            if fname not in company._fields:
                 continue
-            source = self[fname]
-            if not source or self.id in source.company_ids.ids:
+            source = company[fname]
+            if not source or company.id in source.company_ids.ids:
                 continue
-            twin, was_created = self._grove_local_account_twin(source)
+            twin, was_created = company._grove_local_account_twin(source)
             created += was_created
             company_vals[fname] = twin.id
         if company_vals:
-            self.write(company_vals)
+            company.write(company_vals)
 
         partner_repointed = 0
-        Partner = self.env["res.partner"].with_company(self)
-        Default = self.env["ir.default"]
+        Partner = company.env["res.partner"].with_company(company)
+        Default = company.env["ir.default"]
         for fname in DETACHED_PARTNER_DEFAULT_FIELDS:
             if fname not in Partner._fields:
                 continue
             current_id = Partner.default_get([fname]).get(fname)
             if not current_id:
                 continue
-            source = self.env["account.account"].browse(current_id)
-            if self.id in source.company_ids.ids:
+            source = company.env["account.account"].browse(current_id)
+            if company.id in source.company_ids.ids:
                 continue
-            twin, was_created = self._grove_local_account_twin(source)
+            twin, was_created = company._grove_local_account_twin(source)
             created += was_created
-            Default.set("res.partner", fname, twin.id, company_id=self.id)
+            Default.set("res.partner", fname, twin.id, company_id=company.id)
             partner_repointed += 1
 
         return {
