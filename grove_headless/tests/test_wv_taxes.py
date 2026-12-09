@@ -739,7 +739,5 @@ class TestDetachedRootUpgradeSurvives(GroveTaxFixtureMixin, TransactionCase):
         farm_default = env["ir.default"]._get("product.template", "taxes_id", company_id=self.farm.id)
         self.assertTrue(farm_default, "the farm must still bind despite another company's DB failure")
         # The sabotaged company was rolled back: no WV state tax bound for it.
-        boom_state = env["account.tax"].search(
-            [("name", "=", WV_STATE_NAME), ("company_id", "=", boom.id)], limit=1
-        )
+        boom_state = env["account.tax"].search([("name", "=", WV_STATE_NAME), ("company_id", "=", boom.id)], limit=1)
         self.assertFalse(boom_state, "the failing company's partial work must be rolled back")
