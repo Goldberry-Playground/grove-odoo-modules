@@ -128,3 +128,32 @@ class TestDetachedTechnicalAccounts(TransactionCase):
         self.posted_move.invalidate_recordset()
         self.assertEqual(self.posted_move.state, "posted")
         self.assertEqual({(line.account_id.id, line.balance) for line in self.posted_move.line_ids}, lines_before)
+
+    def test_provision_runs_for_a_nursery_only_operator(self):
+        # GOL-4239 rehearsal: setup_books drives this as a normal operator whose session allows
+        # ONLY the detached company (allowed_company_ids=[nursery]), never as superuser. The method
+        # must read the FARM's technical accounts to clone them, so it has to run privileged; before
+        # the sudo fix this raised AccessError on the farm account.account read. The other tests run
+        # as superuser (record rules bypassed) and so never exercised this path.
+        operator = self.env["res.users"].create(
+            {
+                "name": "Books Operator",
+                "login": "gol4239-operator",
+                "company_id": self.nursery.id,
+                "company_ids": [Command.set([self.nursery.id])],
+                "group_ids": [
+                    Command.link(self.env.ref("base.group_user").id),
+                    Command.link(self.env.ref("account.group_account_user").id),
+                ],
+            }
+        )
+        self.assertNotEqual(operator.id, self.env.ref("base.user_root").id, "fixture must be rule-bound")
+        nursery_as_operator = self.nursery.with_user(operator).with_context(
+            allowed_company_ids=[self.nursery.id]
+        )
+        self.assertFalse(nursery_as_operator.env.su, "operator env must enforce record rules")
+        result = nursery_as_operator.grove_provision_detached_technical_accounts()
+        self.assertTrue(result["accounts_created"], "operator run must clone the farm technical accounts")
+        self.assertTrue(result["company_fields_repointed"])
+        suspense = self.nursery.account_journal_suspense_account_id
+        self.assertIn(self.nursery.id, suspense.company_ids.ids)

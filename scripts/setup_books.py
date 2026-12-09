@@ -729,6 +729,20 @@ def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
         f"  REBIND {len(plan)} of {len(templates)} sale template(s) "
         f"(nursery-owned -> nursery WV {state_id}; shared -> WV states {sorted(set(shared_ids) | {state_id})})"
     )
+    # The keep-both write puts another Grove root's WV tax (the farm's) onto a shared
+    # product, so the write session must be allowed to READ every company that owns a
+    # tax in the written set. Under the nursery-only context the account.tax record
+    # rule blocks the farm tax and the write raises AccessError (GOL-4239). Widen
+    # allowed_company_ids to the companies that own the taxes we are about to write.
+    tax_rows = call(
+        models,
+        uid,
+        "account.tax",
+        "read",
+        [sorted(set(keep_ids) | set(shared_ids)), ["company_id"]],
+        {"context": {"active_test": False}},
+    )
+    allowed = sorted({company_id} | {r["company_id"][0] for r in tax_rows if r.get("company_id")})
     for upd in plan:
         write_or_plan(
             models,
@@ -737,7 +751,7 @@ def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
             "product.template",
             "write",
             [[upd["template_id"]], {"taxes_id": [(6, 0, upd["taxes_id"])]}],
-            {"context": ctx(company_id)},
+            {"context": ctx(company_id, allowed_company_ids=allowed)},
             f"rebind template {upd['template_id']}",
         )
 
