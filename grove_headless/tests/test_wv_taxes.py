@@ -11,6 +11,8 @@ return.
 post_install: needs the post_init_hook + data files to have run during init.
 """
 
+from unittest.mock import patch
+
 from odoo.addons.grove_headless.controllers import main as gh_main
 from odoo.addons.grove_headless.hooks import WV_MUNI_NAME, WV_STATE_NAME
 from odoo.addons.grove_headless.tests.common import GroveTaxFixtureMixin
@@ -591,3 +593,151 @@ class TestBranchDuplicateTaxConvergence(GroveTaxFixtureMixin, TransactionCase):
         taxes = self._subtree_state_taxes(env)
         self.assertEqual(len(taxes), 1)
         self.assertEqual(taxes.id, oldest_id, "convergence must keep the oldest record, not recreate a new one")
+
+
+@tagged("post_install", "-at_install")
+class TestDetachedRootUpgradeSurvives(GroveTaxFixtureMixin, TransactionCase):
+    """GOL-4235 (Train #7 Leg B blocker): the WV tax binder must survive a freshly
+    detached nursery root that has NO chart of accounts yet.
+
+    Prod repro (Terra, 2026-12-09): ``grove_schedule_f`` detaches At The Grove
+    Nursery into its own accounting root during the Leg B upgrade, BEFORE
+    ``setup_books.py --company nursery`` creates its books. When ``grove_headless``
+    then ran ``setup_wv_sales_tax``, ``_ensure_company_wv_taxes`` created an
+    ``account.tax`` for that chartless root with no ``tax_group_id`` (and no
+    ``country_id``) — both are required/NOT NULL in Odoo 19 and have no default
+    for a company with zero tax groups and no fiscal country. The INSERT raised a
+    ``NotNullViolation`` and, because the "never abort" except had no savepoint,
+    the aborted transaction took down woodworking, the farm and the whole upgrade
+    ("bound for only 0 of 3"), leaving Odoo in a restart loop.
+
+    These tests assert (b) the create now succeeds for such a root and (a) a
+    per-company DB failure is isolated by a savepoint so every other company still
+    binds and the upgrade completes.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.farm = self.env.ref("base.main_company")
+        # A freshly detached nursery root: standalone (no parent), chartless.
+        self.nursery = self.env["res.company"].create(
+            {"name": "GOL-4235 Nursery (test)", "currency_id": self.farm.currency_id.id}
+        )
+        self.assertFalse(self.nursery.parent_id, "detached nursery must be a standalone root")
+        # Mirror the prod state the bug needed: the root owns NO tax group.
+        self.assertFalse(
+            self.env["account.tax.group"].search([("company_id", "=", self.nursery.id)]),
+            "test precondition: detached nursery root must start with zero tax groups",
+        )
+
+    def _nursery_state_tax(self, env):
+        return env["account.tax"].search(
+            [
+                ("name", "=", WV_STATE_NAME),
+                ("company_id", "=", self.nursery.id),
+                ("type_tax_use", "=", "sale"),
+            ],
+            limit=1,
+        )
+
+    def test_binder_creates_nursery_wv_tax_with_own_group_and_country(self):
+        """(b) The chartless detached root gets its own WV 6% state tax, with a
+        root-owned tax_group_id and a country_id — no NotNullViolation."""
+        from odoo.addons.grove_headless.hooks import setup_wv_sales_tax
+
+        env = self.env(su=True)
+        setup_wv_sales_tax(env)  # must not raise
+
+        state = self._nursery_state_tax(env)
+        self.assertTrue(state, "detached nursery root must get its own WV 6% state tax")
+        self.assertEqual(state.amount, 6.0)
+        self.assertEqual(state.company_id, self.nursery, "the tax must be owned by the detached root")
+        self.assertTrue(state.tax_group_id, "the tax must carry a (NOT NULL) tax group")
+        self.assertEqual(
+            state.tax_group_id.company_id,
+            self.nursery,
+            "a detached root cannot reuse the farm's group (check_company) — it must own its group",
+        )
+        self.assertTrue(state.country_id, "the tax must carry a (NOT NULL) country")
+        # And the authoritative product default is bound for the nursery.
+        default_ids = env["ir.default"]._get("product.template", "taxes_id", company_id=self.nursery.id)
+        self.assertEqual(env["account.tax"].browse(default_ids).mapped("name"), [WV_STATE_NAME])
+
+    def test_nursery_order_is_taxed_6_percent(self):
+        """End-to-end: a sale order on the detached root charges exactly 6%."""
+        from odoo.addons.grove_headless.hooks import setup_wv_sales_tax
+
+        env = self.env(su=True)
+        setup_wv_sales_tax(env)
+        state = self._nursery_state_tax(env)
+
+        product = env["product.product"].create(
+            {
+                "name": "Nursery Tree (GOL-4235)",
+                "type": "consu",
+                "list_price": 100.0,
+                "company_id": self.nursery.id,
+                "taxes_id": [(6, 0, state.ids)],
+            }
+        )
+        partner = env["res.partner"].create({"name": "Nursery Customer"})
+        order = (
+            env["sale.order"]
+            .with_company(self.nursery)
+            .create(
+                {
+                    "partner_id": partner.id,
+                    "company_id": self.nursery.id,
+                    "order_line": [(0, 0, {"product_id": product.id, "product_uom_qty": 1.0, "price_unit": 100.0})],
+                }
+            )
+        )
+        line = order.order_line
+        self.assertAlmostEqual(line.price_tax, 6.0, places=2)
+        self.assertAlmostEqual(order.amount_total, 106.0, places=2)
+
+    def test_savepoint_isolates_a_failing_company_so_others_still_bind(self):
+        """(a) A DB-level failure in one company's binding must NOT poison the
+        transaction for the companies iterated after it.
+
+        A DB error aborts the whole Postgres transaction, not just the failing
+        statement, so a bare try/except leaves the cursor in "current transaction
+        is aborted" and every later company (and the post-loop reads) fails too —
+        the prod cascade. The per-company savepoint rolls the failure back and
+        keeps the transaction usable. We inject a guaranteed DB error (``1/0``)
+        for one sentinel company and assert a good company iterated AFTER it, plus
+        the farm, still bind — and that the binder does not raise."""
+        from odoo.addons.grove_headless import hooks
+
+        env = self.env(su=True)
+        # res.company iterates by (sequence, name); pin sequences so the failing
+        # company is visited BEFORE the good one, and both after the farm.
+        boom = env["res.company"].create(
+            {"name": "GOL-4235 Boom Co (test)", "currency_id": self.farm.currency_id.id, "sequence": 900}
+        )
+        good = env["res.company"].create(
+            {"name": "GOL-4235 Good Co (test)", "currency_id": self.farm.currency_id.id, "sequence": 901}
+        )
+
+        real_retrofit = hooks._retrofit_shipping_product
+
+        def sabotage(e, company, state):
+            if company.id == boom.id:
+                # A real DB error that aborts the transaction, exactly like the
+                # NotNullViolation the detached nursery produced on prod.
+                e.cr.execute("SELECT 1 / 0")
+            return real_retrofit(e, company, state)
+
+        with patch.object(hooks, "_retrofit_shipping_product", side_effect=sabotage):
+            hooks.setup_wv_sales_tax(env)  # must not raise
+
+        # The company AFTER the failing one still bound (savepoint contained the abort).
+        good_default = env["ir.default"]._get("product.template", "taxes_id", company_id=good.id)
+        self.assertTrue(good_default, "a company iterated after a DB failure must still bind")
+        self.assertEqual(env["account.tax"].browse(good_default).mapped("name"), [WV_STATE_NAME])
+        # The farm still bound, and the transaction is usable for post-loop reads.
+        farm_default = env["ir.default"]._get("product.template", "taxes_id", company_id=self.farm.id)
+        self.assertTrue(farm_default, "the farm must still bind despite another company's DB failure")
+        # The sabotaged company was rolled back: no WV state tax bound for it.
+        boom_state = env["account.tax"].search([("name", "=", WV_STATE_NAME), ("company_id", "=", boom.id)], limit=1)
+        self.assertFalse(boom_state, "the failing company's partial work must be rolled back")
