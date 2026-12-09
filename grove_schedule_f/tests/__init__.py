@@ -6,8 +6,8 @@
 from . import (
     test_accounts,  # noqa: F401
     test_agent_group,  # noqa: F401
-    test_detach,  # noqa: F401
     test_cashline,  # noqa: F401
+    test_detach,  # noqa: F401
     test_enterprise,  # noqa: F401
     test_import_dedupe,  # noqa: F401
     test_mirror,  # noqa: F401
