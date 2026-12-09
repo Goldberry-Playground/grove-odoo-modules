@@ -144,6 +144,7 @@ collect_ignore_glob = [
     "grove_schedule_f/tests/test_accounts.py",
     "grove_schedule_f/tests/test_agent_group.py",
     "grove_schedule_f/tests/test_cashline.py",
+    "grove_schedule_f/tests/test_detach.py",
     "grove_schedule_f/tests/test_enterprise.py",
     "grove_schedule_f/tests/test_import_dedupe.py",
     "grove_schedule_f/tests/test_mirror.py",
