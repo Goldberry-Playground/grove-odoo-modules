@@ -66,6 +66,54 @@ def _accessible_companies(company):
     return chain
 
 
+def _ensure_root_tax_group(env, root, country):
+    """Find-or-create an ``account.tax.group`` for a WV tax owned by ``root``.
+
+    GOL-4235: ``account.tax.tax_group_id`` is a **required**, stored computed
+    field whose compute only resolves a group that already exists for the
+    company's hierarchy. A **detached nursery root** restored from prod has **no
+    chart of accounts yet** (its books are created later by
+    ``setup_books.py --company nursery``), so it owns **zero** ``account.tax.group``
+    rows and the ``account.tax`` INSERT fails with
+    ``null value in column "tax_group_id" ... violates not-null constraint`` —
+    which, with no savepoint, aborted the whole Train #7 Leg B upgrade.
+
+    ``tax_group_id`` carries ``check_company`` (the group must belong to a company
+    ``parent_of`` the tax's company — a detached root cannot reuse the farm's
+    group) AND a ``[('country_id', 'in', (country_id, False))]`` domain. So we
+    reuse an already-usable, country-compatible group, else create one owned by
+    the root (country left unset → compatible with any tax country).
+    """
+    Group = env["account.tax.group"].with_company(root)
+    existing = Group.search(
+        [("company_id", "parent_of", root.id), ("country_id", "in", (country.id, False))],
+        order="id asc",
+        limit=1,
+    )
+    if existing:
+        return existing
+    return Group.create({"name": "WV Taxes", "company_id": root.id})
+
+
+def _resolve_tax_country(env, company):
+    """Return a ``res.country`` for a WV sale tax owned by ``company``.
+
+    GOL-4235: ``account.tax.country_id`` is **also NOT NULL** in Odoo 19 and
+    defaults from ``company.account_fiscal_country_id`` — unset on a freshly
+    restored, chartless detached root. Prefer the company's fiscal/partner
+    country, then any existing sale tax's country (keeps every WV tax in one
+    fiscal country, matching the real topology), falling back to the US since the
+    WV tax is unambiguously a West-Virginia, USA tax.
+    """
+    country = company.account_fiscal_country_id or company.country_id
+    if country:
+        return country
+    existing = env["account.tax"].sudo().search([("country_id", "!=", False)], order="id asc", limit=1)
+    if existing:
+        return existing.country_id
+    return env.ref("base.us")
+
+
 def _converge_root_wv_taxes(env, root):
     """Collapse duplicate same-named WV sale taxes in one hierarchy onto the root.
 
@@ -182,31 +230,36 @@ def _ensure_company_wv_taxes(env, company):
             limit=1,
         )
 
-    state = _find(WV_STATE_NAME)
-    if not state:
-        state = Tax.with_company(root).create(
+    def _create(name, amount, description):
+        # GOL-4235: pass tax_group_id and country_id explicitly so the create
+        # succeeds even when ``root`` is a freshly-restored, chartless detached
+        # company that has no default group or fiscal country. For the farm/CI
+        # DB this resolves the same records the computes would, so it is a no-op
+        # there; for a detached nursery root it is what keeps the upgrade alive.
+        # Resolve country first so the group we pick satisfies the group's
+        # ``country_id in (country, False)`` domain.
+        country = _resolve_tax_country(env, root)
+        group = _ensure_root_tax_group(env, root, country)
+        return Tax.with_company(root).create(
             {
-                "name": WV_STATE_NAME,
-                "amount": 6.0,
+                "name": name,
+                "amount": amount,
                 "amount_type": "percent",
                 "type_tax_use": "sale",
                 "company_id": root.id,
-                "description": "WV 6%",
+                "description": description,
+                "tax_group_id": group.id,
+                "country_id": country.id,
             }
         )
 
+    state = _find(WV_STATE_NAME)
+    if not state:
+        state = _create(WV_STATE_NAME, 6.0, "WV 6%")
+
     # Keep the municipal record for the books, but do NOT bind it anywhere.
     if not _find(WV_MUNI_NAME):
-        Tax.with_company(root).create(
-            {
-                "name": WV_MUNI_NAME,
-                "amount": 1.0,
-                "amount_type": "percent",
-                "type_tax_use": "sale",
-                "company_id": root.id,
-                "description": "Muni 1%",
-            }
-        )
+        _create(WV_MUNI_NAME, 1.0, "Muni 1%")
 
     return state
 
@@ -342,7 +395,14 @@ def setup_wv_sales_tax(env):
     roots = env["res.company"].browse(sorted({(c.root_id or c).id for c in companies}))
     for root in roots:
         try:
-            _converge_root_wv_taxes(env, root)
+            # GOL-4235: a DB-level error (e.g. a NOT NULL violation) aborts the
+            # whole transaction, not just the failing statement — a bare
+            # try/except then leaves the cursor in "current transaction is
+            # aborted" and every later company fails too. The savepoint rolls the
+            # failure back and keeps the transaction usable, so the "never abort
+            # install/upgrade" contract actually holds.
+            with env.cr.savepoint():
+                _converge_root_wv_taxes(env, root)
         except Exception as exc:  # never let convergence abort install/upgrade
             _logger.warning(
                 "grove_headless: WV tax convergence FAILED for hierarchy root %s: %s",
@@ -353,31 +413,41 @@ def setup_wv_sales_tax(env):
     bound = 0
     for company in companies:
         try:
-            state = _ensure_company_wv_taxes(env, company)
+            # GOL-4235: wrap each company's binding in a savepoint so a DB-level
+            # failure (the detached nursery's chartless tax INSERT was the
+            # trigger) rolls back to a clean transaction instead of aborting the
+            # whole upgrade and poisoning every company after it. Each company is
+            # now all-or-nothing, and the "bound for N of M" count stays honest.
+            with env.cr.savepoint():
+                state = _ensure_company_wv_taxes(env, company)
 
-            # Authoritative default for new products (UI + website + API).
-            env["ir.default"].set(
-                "product.template",
-                "taxes_id",
-                state.ids,
-                company_id=company.id,
-            )
-
-            # The single-valued company default. A branch may point at a root
-            # company's tax (check_company is parent_of), so this is expected to
-            # succeed — but if it ever cannot, the ir.default above still governs
-            # product creation, so log at WARNING and carry on rather than abort.
-            try:
-                company.account_sale_tax_id = state.id
-            except Exception as exc:
-                _logger.warning(
-                    "grove_headless: could not set account_sale_tax_id for %s (%s); ir.default taxes_id still applies",
-                    company.name,
-                    exc,
+                # Authoritative default for new products (UI + website + API).
+                env["ir.default"].set(
+                    "product.template",
+                    "taxes_id",
+                    state.ids,
+                    company_id=company.id,
                 )
 
-            _retrofit_products(env, company, state)
-            _retrofit_shipping_product(env, company, state)
+                # The single-valued company default. A branch may point at a root
+                # company's tax (check_company is parent_of), so this is expected
+                # to succeed — but if it ever cannot, the ir.default above still
+                # governs product creation, so log at WARNING and carry on rather
+                # than abort. Its own savepoint keeps a flush-time failure here
+                # from rolling back the good ir.default above.
+                try:
+                    with env.cr.savepoint():
+                        company.account_sale_tax_id = state.id
+                except Exception as exc:
+                    _logger.warning(
+                        "grove_headless: could not set account_sale_tax_id for %s (%s); "
+                        "ir.default taxes_id still applies",
+                        company.name,
+                        exc,
+                    )
+
+                _retrofit_products(env, company, state)
+                _retrofit_shipping_product(env, company, state)
             bound += 1
         except Exception as exc:  # never let tax setup abort install/upgrade
             _logger.warning(
