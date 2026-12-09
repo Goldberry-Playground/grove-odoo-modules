@@ -6,6 +6,26 @@ CATCH_ALL_NAMES = ("Product Sales", "Expenses")
 SALE_JOURNAL_ACCOUNT = "4020"
 PURCHASE_JOURNAL_ACCOUNT = "6320"
 
+# res.company account pointers that a chart install fills but that a nursery detached from the farm
+# (GOL-4185) still resolves to the FARM's accounts: bank suspense, liquidity transfer, cash-difference
+# gain/loss and currency-exchange gain/loss. Once the nursery is its own root those farm accounts are
+# unreachable, so a bank-journal create copies one and Odoo refuses the company crossover (GOL-4239).
+# Each is repointed to a company-local twin of the same code before any journal is created.
+DETACHED_TECHNICAL_COMPANY_FIELDS = (
+    "account_journal_suspense_account_id",
+    "transfer_account_id",
+    "default_cash_difference_income_account_id",
+    "default_cash_difference_expense_account_id",
+    "income_currency_exchange_account_id",
+    "expense_currency_exchange_account_id",
+)
+# res.partner company-dependent defaults (Odoo 19 stores these via ir.default, not the removed
+# ir.property) that likewise resolve to the farm's receivable/payable until the nursery owns its own.
+DETACHED_PARTNER_DEFAULT_FIELDS = (
+    "property_account_receivable_id",
+    "property_account_payable_id",
+)
+
 
 class ResCompany(models.Model):
     _inherit = "res.company"
@@ -141,6 +161,87 @@ class ResCompany(models.Model):
             }
         )
         return True
+
+    def _grove_local_account_twin(self, source):
+        """Return this company's account with ``source``'s code, creating a company-local twin if absent.
+
+        ``source`` may belong to another company (the farm, inherited while the nursery was a branch).
+        ``account.account.code`` is computed from ``code_store`` at ``env.company.root_id``, so it is read
+        under ``source``'s OWNING company — reading it under a company that is no longer an ancestor
+        returns empty (GOL-4215). The twin carries the same code, name and account_type and is linked to
+        this company only. Returns ``(account, created)``.
+        """
+        self.ensure_one()
+        owner = source.company_ids[:1] or self
+        src = source.with_company(owner)
+        Account = self.env["account.account"].with_company(self)
+        twin = Account.search([("company_ids", "in", self.id), ("code", "=", src.code)], limit=1)
+        if twin:
+            return twin, False
+        twin = Account.create(
+            {
+                "code": src.code,
+                "name": src.name,
+                "account_type": src.account_type,
+                "company_ids": [Command.link(self.id)],
+            }
+        )
+        return twin, True
+
+    def grove_provision_detached_technical_accounts(self):
+        """Give a detached company its own technical GL accounts and point its company + partner defaults
+        at them, BEFORE any journal is created (GOL-4185 / GOL-4239).
+
+        A nursery detached from the farm keeps ``chart_template`` set (inherited) but owns none of the
+        technical accounts a chart install provides — bank suspense, liquidity transfer, cash-difference
+        gain/loss, currency-exchange gain/loss, and the partner receivable/payable defaults. They all still
+        resolve to the FARM's accounts, which the nursery can no longer reach as a standalone root, so
+        creating a bank journal copies a farm account and Odoo refuses the company crossover. For each such
+        pointer this clones the referenced account into a company-local twin of the same code and repoints
+        onto it (company fields via ``write``; partner defaults via ``ir.default``). Idempotent: a pointer
+        already on a company-local account, or with none set, is left alone. Posted entries are never read
+        or written — this only creates accounts and repoints defaults for FUTURE moves, so historical moves
+        that sit on farm accounts are left exactly as they are (their reclassification is a bookkeeper call).
+
+        Returns ``{accounts_created, company_fields_repointed, partner_defaults_repointed}``.
+        """
+        self.ensure_one()
+        created = 0
+        company_vals = {}
+        for fname in DETACHED_TECHNICAL_COMPANY_FIELDS:
+            if fname not in self._fields:
+                continue
+            source = self[fname]
+            if not source or self.id in source.company_ids.ids:
+                continue
+            twin, was_created = self._grove_local_account_twin(source)
+            created += was_created
+            company_vals[fname] = twin.id
+        if company_vals:
+            self.write(company_vals)
+
+        partner_repointed = 0
+        Partner = self.env["res.partner"].with_company(self)
+        Default = self.env["ir.default"]
+        for fname in DETACHED_PARTNER_DEFAULT_FIELDS:
+            if fname not in Partner._fields:
+                continue
+            current_id = Partner.default_get([fname]).get(fname)
+            if not current_id:
+                continue
+            source = self.env["account.account"].browse(current_id)
+            if self.id in source.company_ids.ids:
+                continue
+            twin, was_created = self._grove_local_account_twin(source)
+            created += was_created
+            Default.set("res.partner", fname, twin.id, company_id=self.id)
+            partner_repointed += 1
+
+        return {
+            "accounts_created": created,
+            "company_fields_repointed": len(company_vals),
+            "partner_defaults_repointed": partner_repointed,
+        }
 
     def grove_schedule_f_setup(self):
         """Create the Schedule F accounts and tags for this company (idempotent).

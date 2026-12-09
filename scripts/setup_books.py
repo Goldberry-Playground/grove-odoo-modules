@@ -867,6 +867,29 @@ def ensure_company_account_pointers(models, uid, args, company_id):
         )
 
 
+def provision_detached_technical_accounts(models, uid, args, company_id):
+    """Provision the nursery's own technical accounts and repoint its company/partner defaults.
+
+    Calls res.company.grove_provision_detached_technical_accounts, which clones the farm's bank-suspense,
+    liquidity-transfer, cash-difference and currency-exchange accounts plus the receivable/payable partner
+    defaults into company-local twins BEFORE any journal is created — so a nursery bank journal no longer
+    copies a farm account and trips a company crossover (GOL-4239). Idempotent; never touches posted moves.
+    """
+    print("  grove_provision_detached_technical_accounts on nursery")
+    result = write_or_plan(
+        models,
+        uid,
+        args.dry_run,
+        "res.company",
+        "grove_provision_detached_technical_accounts",
+        [[company_id]],
+        {"context": ctx(company_id)},
+        "provision nursery technical accounts",
+    )
+    if result is not None:
+        print(f"    result: {result}")
+
+
 def ensure_agent_user(models, uid, args, companies):
     gids = call(
         models,
@@ -987,6 +1010,12 @@ def run(models, uid, args):
         ensure_shared_bank_flag(models, uid, args, companies["farm"])
     print("\n== grove_schedule_f_setup ==")
     run_schedule_f_setup(models, uid, args, companies)
+    if "nursery" in companies:
+        # Must run BEFORE any journal is created: the detached nursery's company + partner account
+        # pointers still resolve to the farm's chart, so a bank-journal create would copy a farm
+        # account and Odoo would refuse the company crossover (GOL-4239).
+        print("\n== Detached technical accounts (nursery) ==")
+        provision_detached_technical_accounts(models, uid, args, companies["nursery"])
     journals = {}
     for key in companies:
         print(f"\n== Journals ({key}) ==")
