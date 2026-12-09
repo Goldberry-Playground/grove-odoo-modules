@@ -148,9 +148,7 @@ class TestDetachedTechnicalAccounts(TransactionCase):
             }
         )
         self.assertNotEqual(operator.id, self.env.ref("base.user_root").id, "fixture must be rule-bound")
-        nursery_as_operator = self.nursery.with_user(operator).with_context(
-            allowed_company_ids=[self.nursery.id]
-        )
+        nursery_as_operator = self.nursery.with_user(operator).with_context(allowed_company_ids=[self.nursery.id])
         self.assertFalse(nursery_as_operator.env.su, "operator env must enforce record rules")
         result = nursery_as_operator.grove_provision_detached_technical_accounts()
         self.assertTrue(result["accounts_created"], "operator run must clone the farm technical accounts")
