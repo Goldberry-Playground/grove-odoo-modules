@@ -641,6 +641,14 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
             "account.payment.method.line",
             "write",
             [[line["id"]], {"payment_account_id": new_val}],
+            # Scope the write to the nursery: both the line (on a company-3 journal) and
+            # the value (a company-3 account, or False) are company-3, but the operator's
+            # default session (ODOO_USER defaults to josh@, whose env.company is the farm)
+            # runs under allowed_company_ids=[farm]. Writing a company-3 payment-method
+            # line under a farm-only session trips the account multi-company rule ->
+            # AccessError, the same class gom#470 fixed on the keep-both rebind. The read
+            # above is already farm-first; the write only needs the nursery.
+            {"context": ctx(company_id)},
             label=f"payment line {line['id']} payment_account_id",
         )
 
