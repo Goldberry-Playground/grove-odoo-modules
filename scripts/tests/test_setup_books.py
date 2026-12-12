@@ -495,6 +495,103 @@ class TestCompanyAccountPointers(unittest.TestCase):
         self.assertTrue(all("transfer_account_id" not in a[1] for a in writes))
 
 
+class TestPaymentMethodLineRepoint(unittest.TestCase):
+    """repoint_payment_method_accounts: a nursery payment-method line whose
+    payment_account_id still resolves to a farm (company-1) account is rebound to the
+    company-3 twin of the same code, or cleared when no twin exists (GOL-4185/4247 item 1).
+    """
+
+    FARM = 1
+    NURSERY = 3
+    JOURNALS = {"STRP": 77, "INV": 70}
+
+    def _run(self):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args, kwargs))
+            if model == "res.company" and method == "search":
+                # _farm_first_ctx resolves the farm company by name.
+                return [self.FARM] if args[0][0][2] == mod.COMPANY_NAMES["farm"] else []
+            if model == "account.payment.method.line" and method == "search_read":
+                return [
+                    # Stripe (Nursery): still on the farm Outstanding Receipts (acct 53).
+                    {"id": 9, "name": "Stripe (Nursery)", "payment_account_id": [53, "Farm Outstanding Receipts"]},
+                    # A line already on a company-3 account -> left alone.
+                    {"id": 5, "name": "Manual", "payment_account_id": [303, "Nursery Outstanding"]},
+                    # A farm account with no company-3 twin -> cleared to the default.
+                    {"id": 11, "name": "Orphan", "payment_account_id": [55, "Farm oddball"]},
+                    # No override set -> skipped before any account read.
+                    {"id": 13, "name": "Bare", "payment_account_id": False},
+                ]
+            if model == "account.account" and method == "read":
+                return [
+                    {"id": 53, "code": "101100", "company_ids": [self.FARM]},
+                    {"id": 303, "code": "101100", "company_ids": [self.NURSERY]},
+                    {"id": 55, "code": "109999", "company_ids": [self.FARM]},
+                ]
+            if model == "account.account" and method == "search":
+                # account_by_code: company-3 twin of code 101100 exists; 109999 does not.
+                code = args[0][0][2]
+                return [453] if code == "101100" else []
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            args = mod.parse_args([])
+            mod.repoint_payment_method_accounts(object(), 1, args, self.NURSERY, self.JOURNALS)
+        finally:
+            mod.call = orig
+        return seen
+
+    def _writes(self, seen):
+        return [a for m, meth, a, kw in seen if m == "account.payment.method.line" and meth == "write"]
+
+    def test_lines_are_scanned_on_the_nursery_journals(self):
+        seen = self._run()
+        reads = [a for m, meth, a, kw in seen if m == "account.payment.method.line" and meth == "search_read"]
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0][0], [("journal_id", "in", [77, 70])])
+
+    def test_farm_account_read_uses_a_farm_first_context(self):
+        seen = self._run()
+        reads = [kw for m, meth, a, kw in seen if m == "account.account" and meth == "read"]
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]["context"]["allowed_company_ids"], [self.FARM, self.NURSERY])
+
+    def test_farm_line_rebinds_to_company3_twin(self):
+        writes = self._writes(self._run())
+        self.assertIn([[9], {"payment_account_id": 453}], writes)
+
+    def test_existing_company3_line_left_alone(self):
+        writes = self._writes(self._run())
+        self.assertTrue(all(w[0] != [5] for w in writes))
+
+    def test_no_twin_clears_the_override(self):
+        writes = self._writes(self._run())
+        self.assertIn([[11], {"payment_account_id": False}], writes)
+
+    def test_line_without_override_is_not_written(self):
+        writes = self._writes(self._run())
+        self.assertTrue(all(w[0] != [13] for w in writes))
+
+    def test_no_nursery_journals_is_a_noop(self):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method))
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            mod.repoint_payment_method_accounts(object(), 1, mod.parse_args([]), self.NURSERY, {})
+        finally:
+            mod.call = orig
+        self.assertEqual(seen, [])
+
+
 class TestAgentUser(unittest.TestCase):
     """ensure_agent_user must survive a single-company run and never strip companies."""
 
