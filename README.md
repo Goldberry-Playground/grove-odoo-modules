@@ -57,7 +57,7 @@ Each React website sends an `X-Grove-Tenant` header. The `grove_headless` module
 |--------|---------|---------|--------|
 | `grove_headless` | 19.0.1.118.0 | REST API + multi-tenant routing + nursery potting-batch workflow + shipping zone engine | Active |
 | `grove_support` | 19.0.1.2.0 | Livechat glue: partner match, `crm.lead` per chat, recent-orders internal note, Discord ping (GOL-2022) | Active |
-| `grove_calendar` | 19.0.1.4.0 | Public `calendar.event` to Discord: weekly "Coming up" webhook digest, Monday 12:00 UTC, plus native Discord scheduled events (`models/calendar_discord.py`) and the public `GET /grove/api/v1/events` feed (GOL-3830) | Active |
+| `grove_calendar` | 19.0.1.4.1 | Public `calendar.event` to Discord: weekly "Coming up" webhook digest, Monday 12:00 UTC, plus native Discord scheduled events (`models/calendar_discord.py`) and the public `GET /grove/api/v1/events` feed (GOL-3830) | Active |
 | `grove_schedule_f` | 19.0.1.1.2 | Schedule F books for the farm and nursery (see `grove_schedule_f/README.md`). Depends on the OCA addons `account_reconcile_oca` and `account_statement_import_sheet_file`, which must be on the Odoo addons path | Active |
 | `grove_ops` | 19.0.1.0.1 | Farm ops Phase 2 people layer: projects, worker roles, week approval of timesheets, sweat-equity register (GOL-4018). Installed and tested in CI since gom#460 (GOL-4207). On `main` only, not on prod until Train #7 | Active |
 | `web_dark_mode` | 19.0.1.0.0 | Vendored OCA `web_dark_mode`: dark mode for the Odoo backend (AGPL-3) | Vendored |
