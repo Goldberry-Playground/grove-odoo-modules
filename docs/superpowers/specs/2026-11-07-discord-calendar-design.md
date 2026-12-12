@@ -132,7 +132,7 @@ Base `https://discord.com/api/v10`, header `Authorization: Bot <token>`, plain `
 
 Rate limits: the cron touches a handful of events per run; on HTTP 429 it stops and retries on the next run. HTTP 404 on PATCH or DELETE clears `discord_event_id` so the next run recreates or forgets the event.
 
-Discord constraints the mapping must respect (Discord API docs, "Guild Scheduled Event Recurrence Rule"): `frequency` is YEARLY 0, MONTHLY 1, WEEKLY 2, DAILY 3. `interval` may be 2 only for WEEKLY, otherwise 1. WEEKLY takes exactly one `by_weekday` (Monday 0 to Sunday 6). DAILY takes a `by_weekday` set, and only certain sets (every day, weekdays, weekends). MONTHLY takes exactly one `by_n_weekday` `{n: 1..5, day}`. YEARLY takes one `by_month` and one `by_month_day`. `recurrence_rule.start` must equal `scheduled_start_time`. Applications cannot set `count` or `end`.
+Discord constraints the mapping must respect (Discord API docs, "Guild Scheduled Event Recurrence Rule"): `frequency` is YEARLY 0, MONTHLY 1, WEEKLY 2, DAILY 3. `interval` may be 2 only for WEEKLY, otherwise 1. WEEKLY takes exactly one `by_weekday` (Monday 0 to Sunday 6), read in UTC (undocumented, seen live 2026-12-12), so an evening series is sent as the next weekday. DAILY takes a `by_weekday` set, and only certain sets (every day, weekdays, weekends). MONTHLY takes exactly one `by_n_weekday` `{n: 1..5, day}`. YEARLY takes one `by_month` and one `by_month_day`. `recurrence_rule.start` must equal `scheduled_start_time`. Applications cannot set `count` or `end`.
 
 ### 2. Unit of sync
 
