@@ -1,6 +1,6 @@
 {
     "name": "Grove Calendar",
-    "version": "19.0.1.4.0",
+    "version": "19.0.1.4.1",
     "category": "Marketing/Calendar",
     "summary": "Public calendar events to Discord: weekly 'This week at the Grove' digest (GOL-3830)",
     "description": """

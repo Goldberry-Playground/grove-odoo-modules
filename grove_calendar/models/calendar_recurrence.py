@@ -5,10 +5,18 @@ occurrence (ruled 2026-11-08), so the Discord bookkeeping for a series lives on
 ``calendar.recurrence`` rather than on each expanded ``calendar.event`` row. The
 fields mirror those on ``calendar.event``; they stay empty in phase B (the weekly
 digest) and are filled by the native-events sync in phase D (Train #6).
+
+It also corrects how core reads a series' start. Core takes the weekday and the
+week from the UTC start, so a series whose UTC date differs from its local one
+(from 7 PM Eastern in winter, 8 PM in summer) landed on the wrong weekday or the
+wrong fortnight. ``_rrule_parse`` and ``_get_start_of_period`` are wrapped to read
+the start in the series' own timezone.
 """
 
 import os
+from datetime import datetime
 
+import pytz
 from odoo import api, fields, models
 
 
@@ -70,6 +78,40 @@ class CalendarRecurrence(models.Model):
                 recurrence.discord_url = f"https://discord.com/events/{guild}/{recurrence.discord_event_id}"
             else:
                 recurrence.discord_url = False
+
+    def _inverse_rrule(self):
+        # Core parses every rule on the whole recordset; go one by one so
+        # _rrule_parse knows which series' timezone to use.
+        for recurrence in self:
+            super(CalendarRecurrence, recurrence)._inverse_rrule()
+
+    def _rrule_parse(self, rule_str, date_start):
+        """Parse the rule against the series' local start instead of the UTC one.
+
+        A rule that names no day (Google often omits BYDAY) takes it from the
+        start, so the start has to be the local one.
+        """
+        if len(self) == 1 and self._is_timed_start(date_start):
+            date_start = self._utc_to_local(date_start)
+        return super()._rrule_parse(rule_str, date_start)
+
+    def _get_start_of_period(self, dt):
+        """Find the start of the local week (or month), not of the UTC one.
+
+        Callers pass a UTC start and convert the result to local time themselves,
+        so the local answer goes back to them in UTC.
+        """
+        if not self._is_timed_start(dt):
+            return super()._get_start_of_period(dt)
+        local_start = super()._get_start_of_period(self._utc_to_local(dt))
+        return self._get_timezone().localize(local_start).astimezone(pytz.utc).replace(tzinfo=None)
+
+    def _is_timed_start(self, dt):
+        """Whether *dt* is a naive UTC start of a timed series (all-day starts have no timezone)."""
+        return isinstance(dt, datetime) and not dt.tzinfo and not self._is_allday()
+
+    def _utc_to_local(self, dt):
+        return pytz.utc.localize(dt).astimezone(self._get_timezone()).replace(tzinfo=None)
 
     def unlink(self):
         """Delete the series' Discord event at once, so a removed series does not
