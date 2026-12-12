@@ -572,6 +572,17 @@ class TestPaymentMethodLineRepoint(unittest.TestCase):
         writes = self._writes(self._run())
         self.assertIn([[11], {"payment_account_id": False}], writes)
 
+    def test_write_is_scoped_to_the_nursery(self):
+        # The operator's default session (ODOO_USER=josh@) runs under the farm company,
+        # so an unscoped write to a company-3 payment-method line trips the account
+        # multi-company rule -> AccessError (same class as gom#470). Every write must
+        # carry allowed_company_ids=[nursery]; the farm-first context is read-only.
+        seen = self._run()
+        write_kwargs = [kw for m, meth, a, kw in seen if m == "account.payment.method.line" and meth == "write"]
+        self.assertTrue(write_kwargs, "expected at least one payment-method-line write")
+        for kw in write_kwargs:
+            self.assertEqual((kw or {}).get("context", {}).get("allowed_company_ids"), [self.NURSERY])
+
     def test_line_without_override_is_not_written(self):
         writes = self._writes(self._run())
         self.assertTrue(all(w[0] != [13] for w in writes))
