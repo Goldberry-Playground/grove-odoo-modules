@@ -42,6 +42,39 @@ def _rec(**over):
     return base
 
 
+class UtcWeekday(unittest.TestCase):
+    """Discord reads ``by_weekday`` in UTC (seen live 2026-12-12: a Friday 8 PM
+    Eastern series sent as Friday listed its repeats on Thursdays)."""
+
+    def test_weekly_moves_to_the_utc_day(self):
+        rule = dr.build_recurrence_rule(_rec(rrule_type="weekly", interval=2, fri=True), START)
+        self.assertEqual(dr.rule_in_utc(rule, 1)["by_weekday"], [5])
+
+    def test_weekly_wraps_around_the_week(self):
+        sunday = dr.build_recurrence_rule(_rec(rrule_type="weekly", sun=True), START)
+        monday = dr.build_recurrence_rule(_rec(rrule_type="weekly", mon=True), START)
+        self.assertEqual(dr.rule_in_utc(sunday, 1)["by_weekday"], [0])
+        self.assertEqual(dr.rule_in_utc(monday, -1)["by_weekday"], [6])
+
+    def test_same_day_is_unchanged(self):
+        rule = dr.build_recurrence_rule(_rec(rrule_type="weekly", tue=True), START)
+        self.assertEqual(dr.rule_in_utc(rule, 0), rule)
+
+    def test_daily_is_unchanged(self):
+        rule = dr.build_recurrence_rule(_rec(rrule_type="daily"), START)
+        self.assertEqual(dr.rule_in_utc(rule, 1), rule)
+
+    def test_monthly_nth_weekday_has_no_utc_form(self):
+        # The day after the 2nd Friday is not always the 2nd Saturday.
+        rec = _rec(rrule_type="monthly", month_by="day", byday="2", weekday="FRI")
+        rule = dr.build_recurrence_rule(rec, START)
+        self.assertIsNone(dr.rule_in_utc(rule, 1))
+        self.assertEqual(dr.rule_in_utc(rule, 0), rule)
+
+    def test_no_rule_stays_no_rule(self):
+        self.assertIsNone(dr.rule_in_utc(None, 1))
+
+
 class RecurrenceMappingTable(unittest.TestCase):
     """One assertion per row of spec section 3 (the expressible patterns)."""
 
