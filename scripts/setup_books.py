@@ -15,7 +15,9 @@ Order of operations:
   5. journals per company (idempotent by code + company)
   6. grove_schedule_f_setup() again on both, so journals created in step 5 get the 4020/6320 defaults
   7. product-category income/expense defaults (ir.default) and per-category income account
-  8. repoint enabled nursery Stripe payment providers to the nursery STRP journal
+  8. repoint enabled nursery Stripe payment providers to the nursery STRP journal, then
+     repoint any nursery payment-method-line outstanding account off the farm's chart
+     (onto the company-3 twin, else cleared to the journal default)
   9. "Grove Agents" user (no password; mint the API key in the UI)
  10. grove_schedule_f.review_threshold is left alone
  11. print the verification table
@@ -566,6 +568,83 @@ def repoint_providers(models, uid, args, nursery_id, nursery_journals):
         )
 
 
+def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journals):
+    """Repoint nursery payment-method-line outstanding accounts off the farm's chart.
+
+    GOL-4185 / GOL-4247 item 1: ``account.payment.method.line.payment_account_id`` —
+    the "Outstanding Receipts/Payments" account a payment debits/credits — is touched
+    by neither ``repoint_providers`` (journal only) nor
+    ``grove_provision_detached_technical_accounts`` (company/partner defaults only). A
+    nursery Stripe line created while the nursery was still a farm branch keeps its
+    ``payment_account_id`` on a farm (company-1) account, so a company-3 payment through
+    that line Dr's a company-1 account -> ``_check_company`` -> the payment fails to post.
+
+    For every payment-method line on a nursery journal whose ``payment_account_id`` is a
+    non-company-3 account, rebind it to the company-3 account of the same code. If no
+    company-3 twin exists, clear the override (``False``) so Odoo falls back to the
+    journal/company default. Idempotent: a line already on a company-3 account, or with
+    no override set, is left alone. The farm account is read under a FARM-FIRST context
+    for the same reason as ``ensure_company_account_pointers`` (GOL-4219): otherwise
+    Odoo 19's account.account rule AccessErrors the farm account and ``code`` reads empty.
+    """
+    journal_ids = [jid for jid in nursery_journals.values() if isinstance(jid, int)]
+    if not journal_ids:
+        print("  NOTE no nursery journals resolved yet; payment-method repoint follows their creation")
+        return
+    lines = call(
+        models,
+        uid,
+        "account.payment.method.line",
+        "search_read",
+        [[("journal_id", "in", journal_ids)]],
+        {"fields": ["name", "payment_account_id"], "context": ctx(company_id, active_test=False)},
+    )
+    acct_ids = [_m2o_id(line.get("payment_account_id")) for line in lines if line.get("payment_account_id")]
+    if not acct_ids:
+        print("  NOTE no payment-method-line outstanding accounts set on the nursery journals; nothing to repoint")
+        return
+    accts = call(
+        models,
+        uid,
+        "account.account",
+        "read",
+        [acct_ids, ["code", "company_ids"]],
+        {"context": _farm_first_ctx(models, uid, company_id)},
+    )
+    by_id = {a["id"]: a for a in accts or []}
+    for line in lines:
+        aid = _m2o_id(line.get("payment_account_id"))
+        if not aid:
+            continue
+        acct = by_id.get(aid, {})
+        name = line.get("name")
+        if company_id in (acct.get("company_ids") or []):
+            print(f"  SKIP payment line {line['id']} ({name!r}) - already a company-{company_id} account (id={aid})")
+            continue
+        code = acct.get("code")
+        twin = account_by_code(models, uid, company_id, code) if code else None
+        if twin:
+            print(
+                f"  REPOINT payment line {line['id']} ({name!r}) -> company-{company_id} account {twin} (code {code})"
+            )
+            new_val = twin
+        else:
+            print(
+                f"  CLEAR payment line {line['id']} ({name!r}) payment_account_id "
+                f"(code {code!r}; no company-{company_id} twin, falling back to journal default)"
+            )
+            new_val = False
+        write_or_plan(
+            models,
+            uid,
+            args.dry_run,
+            "account.payment.method.line",
+            "write",
+            [[line["id"]], {"payment_account_id": new_val}],
+            label=f"payment line {line['id']} payment_account_id",
+        )
+
+
 def ensure_tax_group(models, uid, args, company_id):
     """Find-or-create the nursery's own WV tax group, return its id (or None in dry-run).
 
@@ -1051,6 +1130,8 @@ def run(models, uid, args):
         rebind_nursery_product_taxes(models, uid, args, nursery_id, state_id)
         print("\n== Payment providers ==")
         repoint_providers(models, uid, args, nursery_id, journals["nursery"])
+        print("\n== Payment method outstanding accounts (nursery) ==")
+        repoint_payment_method_accounts(models, uid, args, nursery_id, journals["nursery"])
     print("\n== Grove Agents user ==")
     ensure_agent_user(models, uid, args, companies)
     print("\n(review_threshold left unchanged)")
