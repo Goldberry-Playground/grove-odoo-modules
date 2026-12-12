@@ -6,7 +6,7 @@ guild's events, so a multi-run test sees the same reconciliation the live cron
 would. Covers the spec D test matrix for the events cron.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -272,6 +272,39 @@ class GroveDiscordEventsCronCase(TransactionCase):
         self.assertIn(f"odoo:calendar.recurrence:{recurrence.id}", payload["description"])
         self.assertTrue(recurrence.discord_event_id)
 
+    def _next_local(self, weekday, hour):
+        """Naive UTC for the next *weekday* (Mon 0) at *hour* Eastern, 2 to 8 days out."""
+        day = self.now.replace(tzinfo=_UTC).astimezone(_EASTERN) + timedelta(days=2)
+        day += timedelta(days=(weekday - day.weekday()) % 7)
+        local = day.replace(hour=hour, minute=0, second=0, microsecond=0)
+        return local.astimezone(_UTC).replace(tzinfo=None)
+
+    def _weekly(self, hour, **over):
+        start = self._next_local(4, hour)
+        flags = dict.fromkeys(("mon", "tue", "wed", "thu", "sat", "sun"), False)
+        return self._series(start=start, stop=start + timedelta(hours=3), interval=2, **{**flags, "fri": True, **over})
+
+    def test_evening_series_sends_the_utc_weekday(self):
+        # Friday 8 PM Eastern starts on Saturday in UTC, the day Discord reads.
+        self._weekly(20)
+        self._run()
+        rule = self.fake.calls[-1][1]["recurrence_rule"]
+        self.assertEqual(rule["by_weekday"], [5])
+        self.assertEqual(datetime.fromisoformat(rule["start"]).weekday(), 5)
+
+    def test_daytime_series_keeps_its_weekday(self):
+        self._weekly(12)
+        self._run()
+        self.assertEqual(self.fake.calls[-1][1]["recurrence_rule"]["by_weekday"], [4])
+
+    def test_evening_split_series_sends_utc_weekdays(self):
+        self._weekly(20, sat=True)
+        self._run()
+        rules = [c[1]["recurrence_rule"] for c in self.fake.calls if c[0] == "create"]
+        self.assertEqual(sorted(r["by_weekday"] for r in rules), [[5], [6]])
+        for rule in rules:
+            self.assertEqual([datetime.fromisoformat(rule["start"]).weekday()], rule["by_weekday"])
+
     def test_series_second_run_is_noop(self):
         self._series()
         self._run()
@@ -296,7 +329,7 @@ class GroveDiscordEventsCronCase(TransactionCase):
         return post
 
     def test_two_weekday_series_is_one_discord_series_per_weekday(self):
-        event, local_weekday = self._two_day_series(interval=2)
+        event, _local_weekday = self._two_day_series(interval=2)
         post = self._run_with_ops_webhook()
         creates = [c[1] for c in self.fake.calls if c[0] == "create"]
         self.assertEqual(len(creates), 2)
@@ -305,10 +338,9 @@ class GroveDiscordEventsCronCase(TransactionCase):
             self.assertEqual(payload["recurrence_rule"]["interval"], 2)
             self.assertEqual(payload["recurrence_rule"]["start"], payload["scheduled_start_time"])
             self.assertIn("odoo:grove.calendar.discord.slot:", payload["description"])
-        self.assertEqual(
-            sorted(p["recurrence_rule"]["by_weekday"] for p in creates),
-            sorted([[local_weekday], [(local_weekday + 1) % 7]]),
-        )
+            # Discord reads the weekday in UTC, so it is the one the start falls on.
+            start = datetime.fromisoformat(payload["scheduled_start_time"])
+            self.assertEqual(payload["recurrence_rule"]["by_weekday"], [start.weekday()])
         # Each weekday's series starts on its own next occurrence.
         self.assertEqual(len({p["scheduled_start_time"] for p in creates}), 2)
         # Published natively, so there is nothing to warn ops about.

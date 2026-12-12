@@ -24,6 +24,10 @@ date, monthly last-weekday, any interval above 1 outside weekly,
 daily every N>1 days) returns ``None`` so the caller falls back to posting one
 occurrence at a time (spec section 3).
 
+The weekdays above are local to the series, as Odoo stores them. Discord reads
+them in UTC, so the sync passes each rule through :func:`rule_in_utc` before it
+is sent.
+
 The returned dict omits ``start``; the caller sets ``recurrence_rule.start`` to
 the Discord ``scheduled_start_time`` (they must be equal).
 
@@ -149,6 +153,24 @@ def split_weekly_rules(rec):
     if interval not in (1, 2) or not 2 <= len(days) <= MAX_SPLIT_WEEKDAYS:
         return []
     return [(day, {"frequency": FREQ_WEEKLY, "interval": interval, "by_weekday": [day]}) for day in days]
+
+
+def rule_in_utc(rule, day_shift):
+    """Return *rule* with its weekday moved from local time to UTC, the one Discord reads.
+
+    *day_shift* is the UTC date of the occurrence's start minus its local date:
+    1 for an evening in America, -1 for a morning in Australia, usually 0.
+    ``None`` means the shifted pattern has no Discord form and the caller must fall
+    back: the day after the 2nd Friday is not always the 2nd Saturday. A daily rule
+    covers every weekday, and a yearly one is already built from the UTC start.
+    """
+    if not rule or not day_shift:
+        return rule
+    if rule["frequency"] == FREQ_WEEKLY:
+        return {**rule, "by_weekday": [(day + day_shift) % 7 for day in rule["by_weekday"]]}
+    if rule["frequency"] == FREQ_MONTHLY:
+        return None
+    return rule
 
 
 def _nth_weekday_of_month(year, month, weekday, n):
