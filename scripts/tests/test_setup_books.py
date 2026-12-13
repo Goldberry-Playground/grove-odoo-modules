@@ -20,6 +20,52 @@ def company_read(args, shared_bank, chart="generic_coa", parent=False):
     return [{"grove_owns_shared_bank": shared_bank}]
 
 
+# Farm WV taxes exist on prod (GOL-4262 Case A), so a real run's farm payable step must
+# find them or fail loud. The nursery's own WV taxes likewise exist by the time its payable
+# step runs (ensure_wv_tax created them just before). Harnesses that drive run() in real mode
+# supply both via the helper below, gated to the payable step's own search so the
+# tax-creation path (_ensure_sale_tax, a per-name "=" search) still sees an empty account.tax.
+_FARM_WV_TAXES = [
+    {
+        "id": 10,
+        "name": "WV State Sales Tax 6%",
+        "invoice_repartition_line_ids": [1, 2],
+        "refund_repartition_line_ids": [3, 4],
+    },
+    {
+        "id": 11,
+        "name": "WV Municipal Tax 1%",
+        "invoice_repartition_line_ids": [5, 6],
+        "refund_repartition_line_ids": [7, 8],
+    },
+]
+
+
+def farm_wv_payable_fake(model, method, args, kwargs):
+    """Minimal account.tax / payable fixtures for the WV payable step (GOL-4262).
+
+    Returns a value only for the calls set_wv_tax_payable_account makes (its name-IN
+    account.tax search, the tax read, the repartition read, and the 2200 account lookup);
+    returns None for everything else so the caller falls through to its own generic
+    handling and every other step's behaviour is unchanged. In particular the tax-creation
+    path (_ensure_sale_tax) does a per-name ``("name", "=", ...)`` search, which is NOT
+    matched here, so it still creates the nursery taxes.
+    """
+    ctx_cos = (kwargs or {}).get("context", {}).get("allowed_company_ids")
+    if model == "account.tax" and method == "search":
+        dom = args[0] if args else []
+        name_clause = next((c for c in dom if c and c[0] == "name"), None)
+        payable_search = name_clause is not None and name_clause[1] == "in"
+        return [10, 11] if payable_search and ctx_cos in ([1], [3]) else None
+    if model == "account.tax" and method == "read" and args[0] == [10, 11]:
+        return _FARM_WV_TAXES
+    if model == "account.tax.repartition.line" and method == "read":
+        return [{"id": i, "repartition_type": "tax" if i % 2 == 0 else "base", "account_id": False} for i in args[0]]
+    if model == "account.account" and method == "search" and args[0] and args[0][0][2] == mod.WV_PAYABLE_CODE:
+        return [777]  # the company's 2200 sales-tax payable account
+    return None
+
+
 class TestJournalSpecs(unittest.TestCase):
     def test_farm_journals_include_shared_bank_flag_and_owner_paid(self):
         by_code = {j["code"]: j for j in mod.journal_specs("farm")}
@@ -247,6 +293,9 @@ class TestDryRunWritesNothing(unittest.TestCase):
 
         def fake_call(models, uid, model, method, args, kwargs=None):
             seen.append((model, method, kwargs))
+            fx = farm_wv_payable_fake(model, method, args, kwargs)
+            if fx is not None:
+                return fx
             if model == "res.company" and method == "search":
                 return [{"Goldberry Grove Farm": 1, "At The Grove Nursery": 3}[args[0][0][2]]]
             if model == "account.move" and method == "search_read":
@@ -336,6 +385,9 @@ class TestCompanyFilter(unittest.TestCase):
 
         def fake_call(models, uid, model, method, args, kwargs=None):
             seen.append((model, method, kwargs))
+            fx = farm_wv_payable_fake(model, method, args, kwargs)
+            if fx is not None:
+                return fx
             if model == "res.company" and method == "search":
                 return [{"Goldberry Grove Farm": 1, "At The Grove Nursery": 3}[args[0][0][2]]]
             if model == "res.company" and method == "read":
@@ -378,7 +430,13 @@ class TestCompanyFilter(unittest.TestCase):
         setups = [k["context"]["allowed_company_ids"] for m, meth, k in seen if meth == "grove_schedule_f_setup"]
         self.assertEqual(setups, [[1], [1]])  # farm only, twice
         self.assertNotIn("payment.provider", [m for m, _, _ in seen])
-        self.assertNotIn("account.tax", [m for m, _, _ in seen])
+        # The nursery WV-tax *creation* (tax group + tax create) and product rebind
+        # never run for --company farm. The farm's own WV payable step (GOL-4262) does
+        # read account.tax to find the farm's existing WV taxes, so account.tax may be
+        # read — but nothing about it is created or written on a farm-only pass.
+        self.assertNotIn("account.tax.group", [m for m, _, _ in seen])
+        tax_writes = [(m, meth) for m, meth, _ in seen if m == "account.tax" and meth not in READ_METHODS]
+        self.assertEqual(tax_writes, [])
 
     def test_farm_only_dry_run_writes_nothing(self):
         seen, fake = self._harness()
@@ -516,6 +574,122 @@ class TestProductRebindPlan(unittest.TestCase):
             self.plan([{"id": 8, "company_id": False, "taxes_id": [99, self.FARM_STATE]}]),
             [{"template_id": 8, "taxes_id": sorted([self.FARM_STATE, self.STATE])}],
         )
+
+
+class TestWvRepartitionUpdates(unittest.TestCase):
+    """wv_repartition_updates: only empty/wrong tax-type lines are selected (GOL-4262)."""
+
+    def _line(self, lid, rtype="tax", account=False):
+        return {"id": lid, "repartition_type": rtype, "account_id": account}
+
+    def test_empty_tax_lines_are_selected(self):
+        lines = [self._line(1, "base"), self._line(2, "tax"), self._line(3, "base"), self._line(4, "tax")]
+        self.assertEqual(mod.wv_repartition_updates(lines, 50), [2, 4])
+
+    def test_base_lines_never_selected(self):
+        lines = [self._line(1, "base", account=[9, "income"]), self._line(2, "base")]
+        self.assertEqual(mod.wv_repartition_updates(lines, 50), [])
+
+    def test_tax_line_on_wrong_account_is_selected(self):
+        lines = [self._line(2, "tax", account=[9, "income"])]
+        self.assertEqual(mod.wv_repartition_updates(lines, 50), [2])
+
+    def test_already_pointed_is_noop(self):
+        lines = [self._line(2, "tax", account=[50, "payable"]), self._line(1, "base")]
+        self.assertEqual(mod.wv_repartition_updates(lines, 50), [])
+
+
+class TestSetWvTaxPayableAccount(unittest.TestCase):
+    """set_wv_tax_payable_account: find WV taxes by name, set the payable account on
+    their tax repartition lines, idempotently and within one company (GOL-4262)."""
+
+    COMPANY = 1
+    PAYABLE = 50
+
+    def _run(self, taxes, lines, payable=PAYABLE, dry_run=False, key="farm"):
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args, kwargs))
+            if model == "account.tax" and method == "search":
+                return [t["id"] for t in taxes]
+            if model == "account.tax" and method == "read":
+                return taxes
+            if model == "account.account" and method == "search":
+                return [payable] if payable else []
+            if model == "account.tax.repartition.line" and method == "read":
+                return lines
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            argv = ["--dry-run"] if dry_run else []
+            mod.set_wv_tax_payable_account(object(), 1, mod.parse_args(argv), key, self.COMPANY, "2200")
+        finally:
+            mod.call = orig
+        return seen
+
+    def _tax(self, tid=10, name="WV State Sales Tax 6%"):
+        return {"id": tid, "name": name, "invoice_repartition_line_ids": [1, 2], "refund_repartition_line_ids": [3, 4]}
+
+    def _writes(self, seen):
+        return [(a, kw) for m, meth, a, kw in seen if m == "account.tax.repartition.line" and meth == "write"]
+
+    def test_sets_payable_on_empty_tax_lines(self):
+        lines = [
+            {"id": 1, "repartition_type": "base", "account_id": False},
+            {"id": 2, "repartition_type": "tax", "account_id": False},
+            {"id": 3, "repartition_type": "base", "account_id": False},
+            {"id": 4, "repartition_type": "tax", "account_id": False},
+        ]
+        writes = self._writes(self._run([self._tax()], lines))
+        self.assertEqual(len(writes), 1)
+        args, kw = writes[0]
+        self.assertEqual(args, [[2, 4], {"account_id": self.PAYABLE}])
+        self.assertEqual(kw["context"]["allowed_company_ids"], [self.COMPANY])
+
+    def test_idempotent_when_already_pointed(self):
+        lines = [
+            {"id": 2, "repartition_type": "tax", "account_id": [self.PAYABLE, "payable"]},
+            {"id": 4, "repartition_type": "tax", "account_id": [self.PAYABLE, "payable"]},
+        ]
+        self.assertEqual(self._writes(self._run([self._tax()], lines)), [])
+
+    def test_no_wv_taxes_fails_loud_on_real_run(self):
+        # Finding GOL-4262: a name drift must not silently skip the fix on a real run.
+        with self.assertRaises(SystemExit):
+            self._run([], [])
+
+    def test_no_wv_taxes_dry_run_is_a_note_without_touching_accounts(self):
+        seen = self._run([], [], dry_run=True)
+        self.assertNotIn("account.account", [m for m, _, _, _ in seen])
+        self.assertEqual(self._writes(seen), [])
+
+    def test_both_state_and_muni_taxes_are_written(self):
+        state = self._tax(tid=10, name="WV State Sales Tax 6%")
+        muni = self._tax(tid=11, name="WV Municipal Tax 1%")
+        lines = [
+            {"id": 1, "repartition_type": "base", "account_id": False},
+            {"id": 2, "repartition_type": "tax", "account_id": False},
+            {"id": 3, "repartition_type": "base", "account_id": False},
+            {"id": 4, "repartition_type": "tax", "account_id": False},
+        ]
+        writes = self._writes(self._run([state, muni], lines))
+        # one write per tax (same shared fake line set), each pointing the tax lines at payable
+        self.assertEqual(len(writes), 2)
+        for args, _kw in writes:
+            self.assertEqual(args, [[2, 4], {"account_id": self.PAYABLE}])
+
+    def test_missing_payable_account_fails_real_run(self):
+        with self.assertRaises(SystemExit):
+            self._run([self._tax()], [{"id": 2, "repartition_type": "tax", "account_id": False}], payable=None)
+
+    def test_missing_payable_account_dry_run_is_a_note(self):
+        seen = self._run(
+            [self._tax()], [{"id": 2, "repartition_type": "tax", "account_id": False}], payable=None, dry_run=True
+        )
+        self.assertEqual(self._writes(seen), [])
 
 
 class TestCompanyAccountPointers(unittest.TestCase):
