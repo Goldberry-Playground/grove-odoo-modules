@@ -95,22 +95,115 @@ class TestProviderRepoint(unittest.TestCase):
     def _p(self, pid, company, state="enabled", code="stripe", journal=10):
         return {"id": pid, "company_id": [company, "x"], "state": state, "code": code, "journal_id": [journal, "j"]}
 
-    def test_provider_repoint_only_touches_enabled_nursery_stripe(self):
+    def test_provider_repoint_touches_nursery_stripe_in_any_state(self):
+        # GOL-4247 item 2: the books bootstrap runs while provider 24 is still off, so
+        # the repoint must move a disabled/test nursery Stripe provider too. The company
+        # filter — not the state — is what keeps the farm's own provider out.
         providers = [
-            self._p(24, 3),
-            self._p(18, 1, state="disabled"),
-            self._p(30, 1),  # farm provider, enabled
-            self._p(31, 3, code="paypal"),
-            self._p(32, 3, state="test"),
+            self._p(24, 3),  # enabled nursery stripe
+            self._p(18, 1, state="disabled"),  # farm provider -> excluded by company
+            self._p(30, 1),  # farm provider, enabled -> excluded by company
+            self._p(31, 3, code="paypal"),  # excluded by code
+            self._p(32, 3, state="test"),  # test nursery stripe -> NOW repointed
+            self._p(33, 3, state="disabled"),  # disabled nursery stripe -> NOW repointed
         ]
         plan = mod.provider_repoint_plan(providers, self.JOURNALS, nursery_company_id=3)
-        self.assertEqual(plan, [{"provider_id": 24, "journal_id": 77}])
+        self.assertEqual(
+            plan,
+            [
+                {"provider_id": 24, "journal_id": 77},
+                {"provider_id": 32, "journal_id": 77},
+                {"provider_id": 33, "journal_id": 77},
+            ],
+        )
+
+    def test_farm_stripe_provider_excluded_even_when_enabled(self):
+        self.assertEqual(
+            mod.provider_repoint_plan([self._p(18, 1), self._p(30, 1, state="test")], self.JOURNALS, 3),
+            [],
+        )
 
     def test_already_pointed_is_noop(self):
         self.assertEqual(mod.provider_repoint_plan([self._p(24, 3, journal=77)], self.JOURNALS, 3), [])
 
     def test_missing_strp_journal_plans_nothing(self):
         self.assertEqual(mod.provider_repoint_plan([self._p(24, 3)], {}, 3), [])
+
+
+class TestVerifyNurseryPaymentRouting(unittest.TestCase):
+    JOURNALS = {"STRP": 77, "SQR": 78}
+
+    def _run(self, providers, lines, accts):
+        """Drive nursery_payment_routing_problems with a faked mod.call."""
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            if model == "payment.provider":
+                return providers
+            if model == "account.payment.method.line":
+                return lines
+            if model == "account.account":
+                wanted = set(args[0])
+                return [a for a in accts if a["id"] in wanted]
+            if model == "res.company" and method == "search":
+                return [1]  # farm id, for _farm_first_ctx
+            return []
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            return mod.nursery_payment_routing_problems(object(), 1, 3, self.JOURNALS)
+        finally:
+            mod.call = orig
+
+    def test_clean_routing_has_no_problems(self):
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "test", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [200, "Outstanding"]}],
+            accts=[{"id": 200, "code": "1014", "company_ids": [3]}],
+        )
+        self.assertEqual(problems, [])
+
+    def test_cleared_payment_account_is_clean(self):
+        # A line that fell back to the journal/company default (no override) is fine.
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [78, "SQR"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": False}],
+            accts=[],
+        )
+        self.assertEqual(problems, [])
+
+    def test_provider_on_farm_journal_flagged(self):
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "disabled", "journal_id": [10, "Bank"]}],
+            lines=[],
+            accts=[],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("provider 24", problems[0])
+        self.assertIn("not a nursery journal", problems[0])
+
+    def test_payment_line_on_farm_account_flagged(self):
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [53, "Farm Outstanding"]}],
+            accts=[{"id": 53, "code": "1014", "company_ids": [1]}],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("payment-method line 9", problems[0])
+        self.assertIn("not a company-3 account", problems[0])
+
+    def test_no_nursery_journals_is_a_problem(self):
+        def fake_call(*a, **k):
+            return []
+
+        orig = mod.call
+        mod.call = fake_call
+        try:
+            problems = mod.nursery_payment_routing_problems(object(), 1, 3, {})
+        finally:
+            mod.call = orig
+        self.assertEqual(len(problems), 1)
+        self.assertIn("no nursery journals", problems[0])
 
 
 class TestDryRunWritesNothing(unittest.TestCase):

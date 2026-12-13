@@ -167,10 +167,21 @@ def _m2o_id(value):
 
 
 def provider_repoint_plan(providers: list[dict], nursery_journals: dict, nursery_company_id=None) -> list[dict]:
-    """Updates pointing enabled Stripe providers of the nursery at the nursery STRP journal.
+    """Point the nursery's Stripe provider(s) at the nursery STRP journal, whatever their state.
 
     nursery_journals maps journal code -> id; the nursery company id comes from the
     nursery_company_id argument or a "company_id" key in nursery_journals.
+
+    State is intentionally NOT filtered (GOL-4247 item 2, board 2026-12-12). The books
+    bootstrap runs during the promote window with provider 24 still off (``disabled``
+    on prod, often ``test`` on QA) — it is re-enabled only after the chart is clean. A
+    provider's journal, and therefore its payment-method line, only moves when the
+    provider's ``journal_id`` is written, so gating on ``state == "enabled"`` left a
+    disabled/test nursery provider — and its ``payment_account_id`` — stranded on the
+    farm chart, which ``repoint_payment_method_accounts`` then found nothing to fix. The
+    ``company_id`` filter below already keeps the farm's own Stripe provider out, so
+    rebinding every state is safe: a nursery provider belongs on a nursery journal
+    regardless of whether it is currently live.
     """
     target = nursery_journals.get("STRP")
     company_id = nursery_company_id if nursery_company_id is not None else nursery_journals.get("company_id")
@@ -178,7 +189,7 @@ def provider_repoint_plan(providers: list[dict], nursery_journals: dict, nursery
         return []
     plan = []
     for p in providers:
-        if p.get("code") != "stripe" or p.get("state") != "enabled":
+        if p.get("code") != "stripe":
             continue
         if company_id is not None and _m2o_id(p.get("company_id")) != company_id:
             continue
@@ -651,6 +662,84 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
             {"context": ctx(company_id)},
             label=f"payment line {line['id']} payment_account_id",
         )
+
+
+def nursery_payment_routing_problems(models, uid, company_id, nursery_journals) -> list[str]:
+    """Return a human-readable list of nursery Stripe routing problems (empty == clean).
+
+    GOL-4247 item 2: after the provider + payment-method repoint, assert the end state
+    actually holds, so a silent no-op (a missing STRP journal, a provider the repoint
+    skipped, a payment_account_id still on the farm chart) is caught here instead of at
+    the first company-3 payment, which fails ``_check_company`` at post time in prod. A
+    nursery Stripe provider must sit on a nursery journal, and every payment-method line
+    on a nursery journal must debit a company-3 outstanding account (or none at all, in
+    which case Odoo falls back to the journal/company default, which is company-3).
+    """
+    nursery_journal_ids = {jid for jid in nursery_journals.values() if isinstance(jid, int)}
+    if not nursery_journal_ids:
+        return [f"no nursery journals resolved for company {company_id}; cannot verify payment routing"]
+    problems = []
+    providers = call(
+        models,
+        uid,
+        "payment.provider",
+        "search_read",
+        [[("code", "=", "stripe"), ("company_id", "=", company_id)]],
+        {"fields": ["name", "state", "journal_id"], "context": {"active_test": False}},
+    )
+    for p in providers:
+        jid = _m2o_id(p.get("journal_id"))
+        if jid not in nursery_journal_ids:
+            problems.append(
+                f"nursery Stripe provider {p['id']} ({p.get('name')!r}, state={p.get('state')}) is on "
+                f"journal {jid or 'none'}, not a nursery journal {sorted(nursery_journal_ids)}"
+            )
+    lines = call(
+        models,
+        uid,
+        "account.payment.method.line",
+        "search_read",
+        [[("journal_id", "in", list(nursery_journal_ids))]],
+        {"fields": ["name", "payment_account_id"], "context": ctx(company_id, active_test=False)},
+    )
+    acct_ids = [_m2o_id(line.get("payment_account_id")) for line in lines if line.get("payment_account_id")]
+    by_id = {}
+    if acct_ids:
+        accts = call(
+            models,
+            uid,
+            "account.account",
+            "read",
+            [acct_ids, ["code", "company_ids"]],
+            {"context": _farm_first_ctx(models, uid, company_id)},
+        )
+        by_id = {a["id"]: a for a in accts or []}
+    for line in lines:
+        aid = _m2o_id(line.get("payment_account_id"))
+        if aid and company_id not in (by_id.get(aid, {}).get("company_ids") or []):
+            problems.append(
+                f"payment-method line {line['id']} ({line.get('name')!r}) outstanding account "
+                f"id={aid} (code {by_id.get(aid, {}).get('code')!r}) is not a company-{company_id} account"
+            )
+    return problems
+
+
+def verify_nursery_payment_routing(models, uid, args, company_id, nursery_journals):
+    """Fail the run loudly if the nursery Stripe routing is not clean (GOL-4247 item 2)."""
+    if args.dry_run:
+        print("  NOTE dry-run: skipping post-repoint payment routing verification (no writes happened)")
+        return
+    problems = nursery_payment_routing_problems(models, uid, company_id, nursery_journals)
+    if problems:
+        print("  FAIL nursery payment routing is not clean after repoint:")
+        for problem in problems:
+            print(f"    - {problem}")
+        fail(
+            "nursery Stripe provider or payment-method line still on a non-nursery journal/account "
+            "(GOL-4247 item 2). If provider 24 was off during the run, enable it with the checkout hold "
+            "ON and re-run `setup_books.py --company nursery`, then lift the hold."
+        )
+    print(f"  OK nursery Stripe provider(s) and payment-method line(s) route to company-{company_id}")
 
 
 def ensure_tax_group(models, uid, args, company_id):
@@ -1140,6 +1229,8 @@ def run(models, uid, args):
         repoint_providers(models, uid, args, nursery_id, journals["nursery"])
         print("\n== Payment method outstanding accounts (nursery) ==")
         repoint_payment_method_accounts(models, uid, args, nursery_id, journals["nursery"])
+        print("\n== Verify nursery payment routing ==")
+        verify_nursery_payment_routing(models, uid, args, nursery_id, journals["nursery"])
     print("\n== Grove Agents user ==")
     ensure_agent_user(models, uid, args, companies)
     print("\n(review_threshold left unchanged)")
