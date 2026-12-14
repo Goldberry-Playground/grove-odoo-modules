@@ -754,5 +754,159 @@ class TestAgentUser(unittest.TestCase):
         self.assertEqual(vals["company_ids"], [(6, 0, [1, 3])])
 
 
+class TestOpenOrderRebindPlan(unittest.TestCase):
+    """open_order_line_rebind_plan: swap the farm WV tax for the nursery twin, keep the rest."""
+
+    MAP = {101: 201, 102: 202}  # farm state/muni -> nursery state/muni
+
+    def test_swaps_mapped_tax_and_preserves_others(self):
+        lines = [
+            {"id": 1, "order_id": [1, "S1"], "tax_id": [101]},
+            {"id": 2, "order_id": [2, "S2"], "tax_id": [101, 55]},  # keep the non-WV tax 55
+            {"id": 3, "order_id": [2, "S2"], "tax_id": [102]},
+        ]
+        plan = {p["line_id"]: p for p in mod.open_order_line_rebind_plan(lines, self.MAP)}
+        self.assertEqual(plan[1]["tax_id"], [201])
+        self.assertEqual(plan[2]["tax_id"], [55, 201])
+        self.assertEqual(plan[3]["tax_id"], [202])
+        self.assertEqual(plan[1]["old_tax_id"], [101])
+
+    def test_no_op_when_already_nursery_or_unmapped(self):
+        lines = [
+            {"id": 4, "order_id": [3, "S3"], "tax_id": [201]},  # already nursery
+            {"id": 5, "order_id": [3, "S3"], "tax_id": [999]},  # non-WV, nothing maps
+            {"id": 6, "order_id": [3, "S3"], "tax_id": []},  # no tax
+        ]
+        self.assertEqual(mod.open_order_line_rebind_plan(lines, self.MAP), [])
+
+    def test_dedupes_when_twin_already_present(self):
+        # A line carrying both the farm tax and the nursery twin collapses to one.
+        lines = [{"id": 7, "order_id": [1, "S1"], "tax_id": [101, 201]}]
+        plan = mod.open_order_line_rebind_plan(lines, self.MAP)
+        self.assertEqual(plan[0]["tax_id"], [201])
+
+
+class TestRebindOpenOrderLines(unittest.TestCase):
+    """rebind_open_order_lines: per-order totals-match guard; revert + abort on any drift."""
+
+    NURSERY = 3
+    TAX_ROWS = [
+        {"id": 201, "name": mod.WV_STATE_NAME, "company_id": [3, "n"]},
+        {"id": 202, "name": mod.WV_MUNI_NAME, "company_id": [3, "n"]},
+        {"id": 101, "name": mod.WV_STATE_NAME, "company_id": [1, "f"]},
+        {"id": 102, "name": mod.WV_MUNI_NAME, "company_id": [1, "f"]},
+    ]
+    LINES = [
+        {"id": 1, "order_id": [1, "S1"], "state": "draft", "tax_id": [101]},
+        {"id": 5, "order_id": [1, "S1"], "state": "draft", "tax_id": [999]},  # non-WV, untouched
+        {"id": 2, "order_id": [2, "S2"], "state": "sale", "tax_id": [101, 55]},
+        {"id": 3, "order_id": [2, "S2"], "state": "sale", "tax_id": [102]},
+        {"id": 4, "order_id": [3, "S3"], "state": "sale", "tax_id": [201]},  # already nursery
+    ]
+    ORDERS = {
+        1: {"name": "S1", "state": "draft", "amount_untaxed": 100.0, "amount_tax": 6.0, "amount_total": 106.0},
+        2: {"name": "S2", "state": "sale", "amount_untaxed": 200.0, "amount_tax": 12.0, "amount_total": 212.0},
+    }
+
+    def _apply(self, argv=None, drift=(), tax_rows=None, state_id=201):
+        state = {oid: dict(o) for oid, o in self.ORDERS.items()}
+        line_order = {ln["id"]: mod._m2o_id(ln["order_id"]) for ln in self.LINES}
+        rows = self.TAX_ROWS if tax_rows is None else tax_rows
+        seen = []
+
+        def fake_call(models, uid, model, method, args, kwargs=None):
+            seen.append((model, method, args, kwargs))
+            if model == "account.tax" and method == "search_read":
+                return [dict(r) for r in rows]
+            if model == "sale.order.line" and method == "search_read":
+                return [dict(ln) for ln in self.LINES]
+            if model == "sale.order" and method == "read":
+                ids, fields = args[0], args[1]
+                return [{"id": oid, **{f: state[oid].get(f) for f in fields}} for oid in ids]
+            if model == "sale.order.line" and method == "write":
+                lid, vals = args[0][0], args[1]
+                ids = set(vals["tax_id"][0][2])
+                oid = line_order[lid]
+                if oid in drift and ids & {201, 202}:  # forward write to nursery -> simulate drift
+                    state[oid]["amount_tax"] += 1.0
+                    state[oid]["amount_total"] += 1.0
+                return True
+            return None
+
+        orig = mod.call
+        mod.call = fake_call
+        exc = None
+        try:
+            try:
+                mod.rebind_open_order_lines(object(), 1, mod.parse_args(argv or []), self.NURSERY, state_id)
+            except SystemExit as e:
+                exc = e
+        finally:
+            mod.call = orig
+        return seen, exc
+
+    @staticmethod
+    def _writes(seen):
+        return [
+            (a[0][0], set(a[1]["tax_id"][0][2]))
+            for m, meth, a, kw in seen
+            if m == "sale.order.line" and meth == "write"
+        ]
+
+    def test_happy_path_rebinds_every_order_no_abort(self):
+        seen, exc = self._apply()
+        self.assertIsNone(exc)
+        writes = self._writes(seen)
+        self.assertIn((1, {201}), writes)
+        self.assertIn((2, {55, 201}), writes)
+        self.assertIn((3, {202}), writes)
+        # no revert (no write back to a farm tax)
+        self.assertFalse([w for w in writes if w[1] & {101, 102}])
+
+    def test_writes_are_scoped_to_the_nursery(self):
+        seen, _ = self._apply()
+        write_kw = [kw for m, meth, a, kw in seen if m == "sale.order.line" and meth == "write"]
+        self.assertTrue(write_kw)
+        for kw in write_kw:
+            self.assertEqual((kw or {}).get("context", {}).get("allowed_company_ids"), [self.NURSERY])
+
+    def test_skip_confirmed_leaves_confirmed_orders_untouched(self):
+        seen, exc = self._apply(argv=["--skip-confirmed-order-rebind"])
+        self.assertIsNone(exc)
+        written_lines = {lid for lid, _ in self._writes(seen)}
+        self.assertEqual(written_lines, {1})  # only the draft order's line
+
+    def test_totals_drift_reverts_offending_order_and_aborts(self):
+        # Order 1 (draft, processed first) is clean; order 2 drifts -> revert order 2, abort.
+        seen, exc = self._apply(drift={2})
+        self.assertIsInstance(exc, SystemExit)
+        writes = self._writes(seen)
+        # order 1 committed forward, never reverted
+        self.assertIn((1, {201}), writes)
+        self.assertFalse([w for w in writes if w[0] == 1 and w[1] & {101, 102}])
+        # order 2 lines written forward THEN reverted to the farm tax
+        self.assertIn((2, {55, 201}), writes)
+        self.assertIn((3, {202}), writes)
+        self.assertIn((2, {55, 101}), writes)  # revert line 2
+        self.assertIn((3, {102}), writes)  # revert line 3
+
+    def test_dry_run_writes_nothing(self):
+        seen, exc = self._apply(argv=["--dry-run"])
+        self.assertIsNone(exc)
+        self.assertEqual(self._writes(seen), [])
+
+    def test_no_nursery_twin_is_a_noop(self):
+        # Only farm WV taxes exist (no nursery twin) -> empty map -> no order-line scan.
+        farm_only = [r for r in self.TAX_ROWS if mod._m2o_id(r["company_id"]) == 1]
+        seen, exc = self._apply(tax_rows=farm_only)
+        self.assertIsNone(exc)
+        self.assertNotIn("sale.order.line", [m for m, _, _, _ in seen])
+
+    def test_no_state_id_skips(self):
+        seen, exc = self._apply(state_id=None)
+        self.assertIsNone(exc)
+        self.assertEqual(seen, [])
+
+
 if __name__ == "__main__":
     unittest.main()

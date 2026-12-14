@@ -15,12 +15,17 @@ Order of operations:
   5. journals per company (idempotent by code + company)
   6. grove_schedule_f_setup() again on both, so journals created in step 5 get the 4020/6320 defaults
   7. product-category income/expense defaults (ir.default) and per-category income account
-  8. repoint enabled nursery Stripe payment providers to the nursery STRP journal, then
-     repoint any nursery payment-method-line outstanding account off the farm's chart
-     (onto the company-3 twin, else cleared to the journal default)
-  9. "Grove Agents" user (no password; mint the API key in the UI)
- 10. grove_schedule_f.review_threshold is left alone
- 11. print the verification table
+  8. nursery WV sales tax, default sale tax, product tax rebind, then rebind any OPEN
+     nursery order line (draft + confirmed) off the farm's WV tax onto the nursery's own
+     of the same name/rate — each order's totals must be unchanged or the order is
+     reverted and the run fails (GOL-4247 item 3; --skip-confirmed-order-rebind drops the
+     confirmed orders)
+  9. repoint nursery Stripe payment providers to the nursery STRP journal, then repoint
+     any nursery payment-method-line outstanding account off the farm's chart (onto the
+     company-3 twin, else cleared to the journal default), then verify the routing
+ 10. "Grove Agents" user (no password; mint the API key in the UI)
+ 11. grove_schedule_f.review_threshold is left alone
+ 12. print the verification table
 
 Every write goes through write_or_plan(); --dry-run prints the plan and only reads.
 
@@ -247,6 +252,44 @@ def product_tax_rebind_plan(
                     desired.append(tax_id)
         if set(desired) != set(current):
             plan.append({"template_id": tmpl["id"], "taxes_id": sorted(desired)})
+    return plan
+
+
+def open_order_line_rebind_plan(lines: list[dict], tax_map: dict) -> list[dict]:
+    """Swap a foreign (farm) WV tax for the nursery's own on each open order line.
+
+    GOL-4247 item 3 (board ruling 2026-12-12). ``lines`` are sale.order.line rows
+    carrying ``id``, ``order_id`` and the raw ``tax_id`` id list; ``tax_map`` maps a
+    foreign WV sale-tax id (the farm's WV state / municipal tax) to the nursery's own
+    tax of the SAME name and rate. For every line that carries a mapped tax, that tax
+    id is replaced in place with the nursery twin; every other tax on the line (non-WV
+    taxes, a nursery tax already present) is preserved. A line whose set is unchanged
+    after the swap is dropped, so a re-run is a no-op.
+
+    This is a like-for-like rate swap (farm WV 6% -> nursery WV 6%, farm muni 1% ->
+    nursery muni 1%), so no order total should move; the apply step proves that per
+    order and refuses to commit any order whose totals shift (``rebind_open_order_lines``).
+    """
+    plan = []
+    for ln in lines:
+        current = [t for t in (ln.get("tax_id") or [])]
+        new = []
+        changed = False
+        for t in current:
+            repl = tax_map.get(t, t)
+            if repl != t:
+                changed = True
+            if repl not in new:
+                new.append(repl)
+        if changed and set(new) != set(current):
+            plan.append(
+                {
+                    "line_id": ln["id"],
+                    "order_id": _m2o_id(ln.get("order_id")),
+                    "old_tax_id": sorted(current),
+                    "tax_id": sorted(new),
+                }
+            )
     return plan
 
 
@@ -932,6 +975,170 @@ def rebind_nursery_product_taxes(models, uid, args, company_id, state_id):
         )
 
 
+def _wv_order_rebind_tax_map(models, uid, company_id) -> dict:
+    """Map each foreign (farm) WV sale tax id -> the nursery's own tax of the same name.
+
+    Both roots carry a "WV State Sales Tax 6%" and a "WV Municipal Tax 1%". Once the
+    nursery is detached, an order line still pointing at the farm's record must move to
+    the nursery's twin of the SAME name/rate. Returns {farm_tax_id: nursery_tax_id}
+    (empty when the nursery has no WV tax yet, e.g. a dry-run before ensure_wv_tax ran).
+    """
+    rows = call(
+        models,
+        uid,
+        "account.tax",
+        "search_read",
+        [[("name", "in", list(WV_KEEP_NAMES)), ("type_tax_use", "=", "sale")]],
+        {"fields": ["name", "company_id"], "context": {"active_test": False}},
+    )
+    nursery_by_name = {r["name"]: r["id"] for r in rows if _m2o_id(r.get("company_id")) == company_id}
+    out = {}
+    for r in rows:
+        if _m2o_id(r.get("company_id")) == company_id:
+            continue
+        twin = nursery_by_name.get(r["name"])
+        if twin:
+            out[r["id"]] = twin
+    return out
+
+
+def rebind_open_order_lines(models, uid, args, company_id, state_id):
+    """Rebind open nursery order lines off the farm's WV tax onto the nursery's own.
+
+    GOL-4247 item 3 (board ruling 2026-12-12). After the detach, open nursery orders
+    (draft + confirmed-but-unsettled spring bareroot) still carry the FARM's WV tax on
+    their lines. A company-3 invoice built from such a line recomputes to nursery WV at
+    best, or trips ``_check_company`` / drops the tax at worst. farm-WV and nursery-WV
+    are both 6% (and 1% municipal), so this is a like-for-like rate swap that must leave
+    every order total identical.
+
+    The board approved rewriting the confirmed orders ONLY on the condition that each
+    order's untaxed/tax/total is unchanged before vs. after; any drift means no prod and
+    back to the board. XML-RPC has no cross-call savepoint, so the guard is enforced
+    per order: write the order's lines, re-read its totals, and the instant a total
+    moves, REVERT that order's lines and ``fail()`` — earlier orders that matched stay
+    committed (they are correct), and no later order is touched. Draft orders are rebound
+    the same way; ``--skip-confirmed-order-rebind`` leaves the confirmed orders alone.
+    """
+    if not state_id:
+        print("  NOTE nursery WV state tax not resolved (dry-run); skipping open-order rebind")
+        return
+    tax_map = _wv_order_rebind_tax_map(models, uid, company_id)
+    if not tax_map:
+        print("  SKIP open-order rebind - no foreign WV sale tax maps to a nursery twin")
+        return
+    foreign_ids = sorted(tax_map)
+    lines = call(
+        models,
+        uid,
+        "sale.order.line",
+        "search_read",
+        [
+            [
+                ("order_id.company_id", "=", company_id),
+                ("tax_id", "in", foreign_ids),
+                ("state", "in", ["draft", "sent", "sale", "done"]),
+            ]
+        ],
+        {"fields": ["order_id", "tax_id", "state"], "context": ctx(company_id, active_test=False)},
+    )
+    plan = open_order_line_rebind_plan(lines, tax_map)
+    if not plan:
+        print(f"  SKIP open-order rebind - {len(lines)} open nursery line(s) already on a nursery WV tax")
+        return
+    by_order = {}
+    for upd in plan:
+        by_order.setdefault(upd["order_id"], []).append(upd)
+    order_ids = sorted(by_order)
+    orders = call(
+        models,
+        uid,
+        "sale.order",
+        "read",
+        [order_ids, ["name", "state", "amount_untaxed", "amount_tax", "amount_total"]],
+        {"context": ctx(company_id)},
+    )
+    by_id = {o["id"]: o for o in orders}
+    drafts = [oid for oid in order_ids if by_id.get(oid, {}).get("state") in ("draft", "sent")]
+    confirmed = [oid for oid in order_ids if by_id.get(oid, {}).get("state") in ("sale", "done")]
+    print(
+        f"  REBIND {len(plan)} line(s) across {len(order_ids)} open order(s): "
+        f"{len(drafts)} draft, {len(confirmed)} confirmed"
+    )
+    print(f"         map farm WV {foreign_ids} -> nursery WV {[tax_map[f] for f in foreign_ids]} (like-for-like rate)")
+    if confirmed and args.skip_confirmed_order_rebind:
+        print(f"  NOTE --skip-confirmed-order-rebind: leaving {len(confirmed)} confirmed order(s) untouched")
+        order_ids = drafts
+    elif confirmed:
+        print(
+            f"  NOTE rebinding {len(confirmed)} confirmed order(s) per GOL-4247 board ruling 2026-12-12 "
+            f"(totals-match guard enforced per order below)"
+        )
+    if args.dry_run:
+        for oid in order_ids:
+            o = by_id[oid]
+            print(
+                f"  PLAN order {o.get('name')} (id={oid}, state={o.get('state')}): "
+                f"untaxed={o.get('amount_untaxed')} tax={o.get('amount_tax')} total={o.get('amount_total')}; "
+                f"{len(by_order[oid])} line(s) -> nursery WV (no write)"
+            )
+        return
+    rebound = 0
+    for oid in order_ids:
+        before = by_id[oid]
+        for upd in by_order[oid]:
+            call(
+                models,
+                uid,
+                "sale.order.line",
+                "write",
+                [[upd["line_id"]], {"tax_id": [(6, 0, upd["tax_id"])]}],
+                {"context": ctx(company_id)},
+            )
+        after = call(
+            models,
+            uid,
+            "sale.order",
+            "read",
+            [[oid], ["amount_untaxed", "amount_tax", "amount_total"]],
+            {"context": ctx(company_id)},
+        )[0]
+        deltas = {
+            f: round((after.get(f) or 0.0) - (before.get(f) or 0.0), 2)
+            for f in ("amount_untaxed", "amount_tax", "amount_total")
+        }
+        if any(abs(d) >= 0.01 for d in deltas.values()):
+            for upd in by_order[oid]:
+                call(
+                    models,
+                    uid,
+                    "sale.order.line",
+                    "write",
+                    [[upd["line_id"]], {"tax_id": [(6, 0, upd["old_tax_id"])]}],
+                    {"context": ctx(company_id)},
+                )
+            print(f"  FAIL order {before.get('name')} (id={oid}) totals moved on rebind -> REVERTED:")
+            print(
+                f"    before untaxed={before.get('amount_untaxed')} tax={before.get('amount_tax')} "
+                f"total={before.get('amount_total')}"
+            )
+            print(
+                f"    after  untaxed={after.get('amount_untaxed')} tax={after.get('amount_tax')} "
+                f"total={after.get('amount_total')}  deltas={deltas}"
+            )
+            fail(
+                "open-order WV rebind changed an order total (GOL-4247 item 3). The offending order was "
+                "reverted and no further orders were touched. Back to the board per the 2026-12-12 ruling."
+            )
+        print(
+            f"  OK order {before.get('name')} (id={oid}, state={before.get('state')}): "
+            f"untaxed={before.get('amount_untaxed')} tax={before.get('amount_tax')} "
+            f"total={before.get('amount_total')} unchanged ({len(by_order[oid])} line(s) rebound)"
+        )
+        rebound += 1
+    print(f"  DONE {rebound} order(s) rebound onto nursery WV tax(es); every order total unchanged")
+
+
 def set_nursery_default_sale_tax(models, uid, args, company_id, state_id):
     """Point the nursery company + new-product default at its own WV state tax.
 
@@ -1183,6 +1390,13 @@ def parse_args(argv=None):
         default="all",
         help="run bootstrap for a single company only (default: all)",
     )
+    p.add_argument(
+        "--skip-confirmed-order-rebind",
+        action="store_true",
+        help="rebind only draft nursery orders to the nursery WV tax; leave confirmed orders untouched "
+        "(GOL-4247 item 3). Draft orders are always rebound; confirmed orders are rebound by default "
+        "under the per-order totals-match guard (board ruling 2026-12-12).",
+    )
     return p.parse_args(argv)
 
 
@@ -1225,6 +1439,8 @@ def run(models, uid, args):
         set_nursery_default_sale_tax(models, uid, args, nursery_id, state_id)
         print("\n== Product tax rebind (nursery) ==")
         rebind_nursery_product_taxes(models, uid, args, nursery_id, state_id)
+        print("\n== Open-order WV tax rebind (nursery) ==")
+        rebind_open_order_lines(models, uid, args, nursery_id, state_id)
         print("\n== Payment providers ==")
         repoint_providers(models, uid, args, nursery_id, journals["nursery"])
         print("\n== Payment method outstanding accounts (nursery) ==")
