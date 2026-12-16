@@ -89,6 +89,7 @@ from . import (
     test_seed_season,  # noqa: F401
     test_seed_settlement,  # noqa: F401
     test_settlement_failure_handling,  # noqa: F401
+    test_setup_books_order_rebind,  # noqa: F401
     test_shared_pool_qty,  # noqa: F401
     test_ship_wave_hand_label,  # noqa: F401
     test_shipping_calendar,  # noqa: F401

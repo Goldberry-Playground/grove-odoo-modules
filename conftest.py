@@ -92,6 +92,7 @@ collect_ignore_glob = [
     "grove_headless/tests/test_mark_shipped_tracking.py",
     "grove_headless/tests/test_pickup_settlement.py",
     "grove_headless/tests/test_settlement_failure_handling.py",
+    "grove_headless/tests/test_setup_books_order_rebind.py",
     "grove_headless/tests/test_ship_wave_hand_label.py",
     "grove_headless/tests/test_label_batch.py",
     "grove_headless/tests/test_label_batch_zones.py",
