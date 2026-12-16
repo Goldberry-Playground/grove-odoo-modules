@@ -131,3 +131,12 @@ class TestProductListQueries(GroveTaxFixtureMixin, HttpCase):
         bare = cards[without_image.id]
         self.assertIsNone(bare["image_url"])
         self.assertFalse(bare["image_128"])
+
+    def test_card_says_whether_a_bareroot_variant_exists(self):
+        # The storefront offers a pre-order on it; a potted-only tree has none to offer.
+        paired = self._variant_template("List Pawpaw", 1)
+        potted_only = self._add_products(1, 0)
+        potted_only.grove_shipping_tier = "potted"
+        cards = {p["id"]: p for p in self._get()["results"]}
+        self.assertIs(cards[paired.id]["has_bareroot"], True)
+        self.assertIs(cards[potted_only.id]["has_bareroot"], False)
