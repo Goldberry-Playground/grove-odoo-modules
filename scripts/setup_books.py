@@ -15,18 +15,21 @@ Order of operations:
   5. journals per company (idempotent by code + company)
   6. grove_schedule_f_setup() again on both, so journals created in step 5 get the 4020/6320 defaults
   7. product-category income/expense defaults (ir.default) and per-category income account
-  8. nursery WV sales tax, default sale tax, product tax rebind, then rebind any OPEN
+  8. set the WV sales-tax payable (liability) account on each company's WV tax repartition
+     lines (farm + nursery; without it collected tax posts to the sale's income account —
+     a Schedule F Line 11 revenue account — instead of a liability, GOL-4262)
+  9. nursery WV sales tax, default sale tax, product tax rebind, then rebind any OPEN
      nursery order line (draft + confirmed) off the farm's WV tax onto the nursery's own
      of the same name/rate — refused up front if the two taxes differ in rate, and the run
      stops at the first order whose totals move (GOL-4247 item 3;
      --skip-confirmed-order-rebind drops the confirmed orders). Then clear the farm's fiscal
      position from open nursery orders, or Odoo refuses to invoice them
-  9. repoint nursery Stripe payment providers to the nursery STRP journal, then repoint
+ 10. repoint nursery Stripe payment providers to the nursery STRP journal, then repoint
      any nursery payment-method-line outstanding account off the farm's chart (onto the
      company-3 twin, else cleared to the journal default), then verify the routing
- 10. "Grove Agents" user (no password; mint the API key in the UI)
- 11. grove_schedule_f.review_threshold is left alone
- 12. print the verification table
+ 11. "Grove Agents" user (no password; mint the API key in the UI)
+ 12. grove_schedule_f.review_threshold is left alone
+ 13. print the verification table
 
 Every write goes through write_or_plan(); --dry-run prints the plan and only reads.
 
@@ -83,6 +86,13 @@ WV_TAX_GROUP_NAME = "WV Sales Tax"
 WV_KEEP_NAMES = (WV_STATE_NAME, WV_MUNI_NAME)
 # What must match between a farm tax and its nursery twin for a swap to leave order totals alone.
 TAX_RATE_FIELDS = ("amount", "amount_type", "price_include")
+# Sales-tax payable (liability) account for the WV tax repartition lines (GOL-4262).
+# Without an account_id on the "tax"-type repartition line, Odoo posts collected tax
+# to the sale's own account (account_tax.py:2365) — under the Schedule F chart that is
+# a Line 11 income account, so WV sales tax would be booked as revenue, not a liability.
+# Josh (board, GOL-4262 2026-12-16) confirmed 2200 for both the farm and the nursery;
+# --nursery-wv-payable-code can override the nursery's code if Penny reassigns it.
+WV_PAYABLE_CODE = "2200"
 # res.company account pointers that a chart install fills, but that still resolve
 # to the farm (company 1) until the nursery owns its own chart. Rebound to the
 # company-3 account of the same code (GOL-4215, item 3 — the "B3 pointers").
@@ -293,6 +303,24 @@ def open_order_line_rebind_plan(lines: list[dict], tax_map: dict) -> list[dict]:
                 }
             )
     return plan
+
+
+def wv_repartition_updates(lines: list[dict], payable_id: int) -> list[int]:
+    """Repartition-line ids whose account must be set to the sales-tax payable account.
+
+    Only "tax"-type lines carry the collected tax; "base" lines are left alone.
+    A line already pointed at payable_id is skipped, so a re-run is a no-op. Each
+    line dict carries ``id``, ``repartition_type`` and ``account_id`` (m2o pair,
+    id, or False).
+    """
+    out = []
+    for line in lines:
+        if line.get("repartition_type") != "tax":
+            continue
+        if _m2o_id(line.get("account_id")) == payable_id:
+            continue
+        out.append(line["id"])
+    return out
 
 
 # ------------------------------------------------------------------ plumbing
@@ -1206,6 +1234,90 @@ def clear_foreign_fiscal_positions(models, uid, args, company_id):
     print(f"  CLEARED another company's fiscal position on {len(ids)} open order(s); every total unchanged")
 
 
+def set_wv_tax_payable_account(models, uid, args, key, company_id, payable_code):
+    """Point a company's WV sale-tax repartition lines at the sales-tax payable account.
+
+    GOL-4262. Resolves the WV state + municipal sale taxes by name + company (never by
+    id) and, for each "tax"-type repartition line, sets ``account_id`` to the company's
+    sales-tax payable account so collected WV tax posts to a liability instead of the
+    sale's income account (account_tax.py:2365). Idempotent: only lines whose account
+    differs are written. A missing payable account is fatal on a real run (the chart
+    must be set up first) but only a note in dry-run so the plan still prints. All
+    reads/writes are scoped to ``company_id`` so the write stays within one company's
+    chart (the taxes and the account are both company-local — no crossover).
+    """
+    tax_ids = call(
+        models,
+        uid,
+        "account.tax",
+        "search",
+        [
+            [
+                ("name", "in", list(WV_KEEP_NAMES)),
+                ("type_tax_use", "=", "sale"),
+                ("company_id", "=", company_id),
+            ]
+        ],
+        {"context": ctx(company_id, active_test=False)},
+    )
+    if not tax_ids:
+        if args.dry_run:
+            print(
+                f"  NOTE no WV sale taxes resolved on {key} yet (dry-run); would set the payable account on a real run"
+            )
+            return
+        # On a real run the taxes must exist by now (farm: already on prod, GOL-4262 Case A;
+        # nursery: just created by ensure_wv_tax). Finding none means a name drift off
+        # WV_KEEP_NAMES, so the fix would silently no-op and collected tax keep posting to the
+        # sale's income account — fail loud rather than report success on a skipped fix.
+        fail(
+            f"No WV sale taxes ({' / '.join(WV_KEEP_NAMES)}) found on {key}; expected them to exist "
+            "by this step. Refusing to report success — collected WV tax would keep posting to the "
+            "sale's income account. Check the tax names on this company."
+        )
+    payable = account_by_code(models, uid, company_id, payable_code)
+    if not payable:
+        if args.dry_run:
+            print(f"  NOTE account {payable_code} not present yet on {key}; would be set on a real run")
+            return
+        fail(f"Sales-tax payable account {payable_code} not found on {key}; run chart setup first")
+    taxes = call(
+        models,
+        uid,
+        "account.tax",
+        "read",
+        [tax_ids, ["name", "invoice_repartition_line_ids", "refund_repartition_line_ids"]],
+        {"context": ctx(company_id)},
+    )
+    for tax in taxes:
+        line_ids = (tax.get("invoice_repartition_line_ids") or []) + (tax.get("refund_repartition_line_ids") or [])
+        if not line_ids:
+            continue
+        lines = call(
+            models,
+            uid,
+            "account.tax.repartition.line",
+            "read",
+            [line_ids, ["repartition_type", "account_id"]],
+            {"context": ctx(company_id)},
+        )
+        to_set = wv_repartition_updates(lines, payable)
+        if not to_set:
+            print(f"  SKIP {tax['name']!r} repartition lines already -> {payable_code} ({key})")
+            continue
+        print(f"  SET {tax['name']!r} repartition lines {to_set} account -> {payable_code} ({key})")
+        write_or_plan(
+            models,
+            uid,
+            args.dry_run,
+            "account.tax.repartition.line",
+            "write",
+            [to_set, {"account_id": payable}],
+            {"context": ctx(company_id)},
+            f"wv tax lines account {payable_code} ({key})",
+        )
+
+
 def set_nursery_default_sale_tax(models, uid, args, company_id, state_id):
     """Point the nursery company + new-product default at its own WV state tax.
 
@@ -1464,6 +1576,11 @@ def parse_args(argv=None):
         "(GOL-4247 item 3). Draft orders are always rebound; confirmed orders are rebound by default "
         "under the per-order totals-match guard (board ruling 2026-12-12).",
     )
+    p.add_argument(
+        "--nursery-wv-payable-code",
+        default=WV_PAYABLE_CODE,
+        help="account code for the nursery WV sales-tax payable account (farm always uses 2200)",
+    )
     return p.parse_args(argv)
 
 
@@ -1496,6 +1613,12 @@ def run(models, uid, args):
     for key in companies:
         print(f"\n== Category defaults ({key}) ==")
         set_category_defaults(models, uid, args, key, companies[key])
+    if "farm" in companies:
+        # Farm WV taxes already exist on prod (GOL-4262 Case A); patch their
+        # repartition lines onto the sales-tax payable account. The nursery's own WV
+        # taxes are created below, so its payable step runs after ensure_wv_tax.
+        print("\n== WV sales-tax payable account (farm) ==")
+        set_wv_tax_payable_account(models, uid, args, "farm", companies["farm"], WV_PAYABLE_CODE)
     if "nursery" in companies:
         nursery_id = companies["nursery"]
         print("\n== Company account pointers (nursery) ==")
@@ -1504,6 +1627,8 @@ def run(models, uid, args):
         state_id = ensure_wv_tax(models, uid, args, nursery_id)
         print("\n== Default sale tax (nursery) ==")
         set_nursery_default_sale_tax(models, uid, args, nursery_id, state_id)
+        print("\n== WV sales-tax payable account (nursery) ==")
+        set_wv_tax_payable_account(models, uid, args, "nursery", nursery_id, args.nursery_wv_payable_code)
         print("\n== Product tax rebind (nursery) ==")
         rebind_nursery_product_taxes(models, uid, args, nursery_id, state_id)
         print("\n== Open-order WV tax rebind (nursery) ==")
