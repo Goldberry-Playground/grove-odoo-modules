@@ -46,6 +46,20 @@ except ImportError:  # loaded standalone (tests import by file path)
     plant_compliance = _load_sibling("plant_compliance")
 
 
+class UnsatisfiableSubstitution(ValueError):
+    """A restricted bundle component cannot be swapped for a substitute that is
+    itself compliant at the destination.
+
+    Raised in two cases (GOL-2975): no substitute is defined for the blocked
+    genus, or the mapped substitute is itself blocked/unparseable at the
+    destination. Subclasses ``ValueError`` so existing ``except ValueError``
+    callers (the checkout's best-effort wrapper) keep catching it unchanged,
+    while a distinct type lets the GOL-2952 item-2 policy switch treat "no
+    compliant carton is possible for this destination" as a hard, loud fail
+    rather than a silent default-ship or a silent blocked swap.
+    """
+
+
 class Substitute(NamedTuple):
     """What we ship in place of a restricted genus."""
 
@@ -111,9 +125,12 @@ def swaps_for_state(components, state_code: str) -> list[ComponentSwap]:
     state; unblocked components (and components with an empty/unparseable
     botanical name — curated bundle contents, left as-is) are untouched.
 
-    Raises ``ValueError`` if a component IS blocked but no substitute is defined:
-    that is a data gap that would silently break the "bundles ship everywhere"
-    promise, so we fail loud (the checkout catches it and logs rather than 500s).
+    Raises ``UnsatisfiableSubstitution`` (a ``ValueError`` subclass) if a blocked
+    component cannot be shipped compliantly into ``state_code`` — either no
+    substitute is defined for it, or the mapped substitute is itself
+    blocked/unparseable at that destination. Both are cases where no compliant
+    carton can be produced, so we fail loud rather than silently shipping a
+    blocked taxon (the checkout catches it and logs/fails rather than 500s).
     """
     swaps: list[ComponentSwap] = []
     for botanical, label in components:
@@ -125,9 +142,24 @@ def swaps_for_state(components, state_code: str) -> list[ComponentSwap]:
             continue
         sub = _substitute_for(genus, species)
         if sub is None:
-            raise ValueError(
+            raise UnsatisfiableSubstitution(
                 f"Bundle component {botanical!r} is restricted into {state_code} "
                 f"but no substitute is defined (genus {genus!r})."
+            )
+        # Destination-aware guard (GOL-2975 AC#3). The substitute map is static,
+        # so a substitute can carry its OWN carve-out that overlaps this
+        # destination (e.g. Carya is blocked AZ/NM). ``validate_substitutes``
+        # pins the current map offline, but the map changes after deploy and the
+        # swap is chosen by offending taxon alone — so re-check the substitute
+        # against the SAME carve-out gate at pick time. Never emit a swap to a
+        # taxon that is itself blocked (or unparseable, hence unverifiable) here:
+        # that would just move the block, not clear it. Fail loud instead.
+        sub_parsed = plant_compliance.parse_taxon(sub.botanical)
+        if sub_parsed is None or plant_compliance.is_taxon_blocked(sub_parsed[0], sub_parsed[1], state_code):
+            raise UnsatisfiableSubstitution(
+                f"Bundle component {botanical!r} is restricted into {state_code} and its mapped "
+                f"substitute {sub.botanical!r} is itself unavailable there (blocked or unparseable) "
+                f"— refusing to ship a blocked substitute."
             )
         swaps.append(ComponentSwap(botanical, label, sub.botanical, sub.label, sub.native))
     return swaps
