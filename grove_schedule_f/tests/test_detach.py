@@ -164,6 +164,20 @@ class TestDetachedTechnicalAccounts(TransactionCase):
         suspense = self.nursery.account_journal_suspense_account_id
         self.assertIn(self.nursery.id, suspense.company_ids.ids)
 
+    def _name_the_nursery(self, company=None):
+        """Give ``company`` the name the migration looks for, taking it from any company that has it.
+
+        SQL, like the detach itself: an ORM rename also writes the company's partner, which the planted
+        farm pointers make Odoo refuse.
+        """
+        self.env.flush_all()
+        self.env.cr.execute(
+            "UPDATE res_company SET name = name || ' ' || id::text || ' (other)' WHERE name = 'At The Grove Nursery'"
+        )
+        if company:
+            self.env.cr.execute("UPDATE res_company SET name = 'At The Grove Nursery' WHERE id = %s", (company.id,))
+        self.env.invalidate_all()
+
     def _migrate(self):
         spec = importlib.util.spec_from_file_location("grove_schedule_f_end_migrate", MIGRATION)
         module = importlib.util.module_from_spec(spec)
@@ -183,7 +197,7 @@ class TestDetachedTechnicalAccounts(TransactionCase):
         return customer
 
     def test_upgrade_lets_the_detached_nursery_take_new_customers(self):
-        self.nursery.name = "At The Grove Nursery"
+        self._name_the_nursery(self.nursery)
         with self.assertRaises(UserError), self.env.cr.savepoint():
             self._new_customer()
         self._migrate()
@@ -192,14 +206,14 @@ class TestDetachedTechnicalAccounts(TransactionCase):
             self.assertIn(self.nursery.id, customer[fname].company_ids.ids, fname)
 
     def test_upgrade_leaves_a_nursery_that_is_still_a_branch_alone(self):
-        self.env["res.company"].search([("name", "=", "At The Grove Nursery")]).name = "Renamed"
+        self._name_the_nursery()
         self.env["res.company"].create({"name": "At The Grove Nursery", "parent_id": self.farm.id})
         with mock.patch.object(type(self.farm), "grove_provision_detached_technical_accounts") as provision:
             self._migrate()
         provision.assert_not_called()
 
     def test_upgrade_survives_a_provisioning_failure(self):
-        self.nursery.name = "At The Grove Nursery"
+        self._name_the_nursery(self.nursery)
         with (
             mock.patch.object(
                 type(self.farm), "grove_provision_detached_technical_accounts", side_effect=UserError("x")
