@@ -19,7 +19,8 @@ Order of operations:
      nursery order line (draft + confirmed) off the farm's WV tax onto the nursery's own
      of the same name/rate — refused up front if the two taxes differ in rate, and the run
      stops at the first order whose totals move (GOL-4247 item 3;
-     --skip-confirmed-order-rebind drops the confirmed orders)
+     --skip-confirmed-order-rebind drops the confirmed orders). Then clear the farm's fiscal
+     position from open nursery orders, or Odoo refuses to invoice them
   9. repoint nursery Stripe payment providers to the nursery STRP journal, then repoint
      any nursery payment-method-line outstanding account off the farm's chart (onto the
      company-3 twin, else cleared to the journal default), then verify the routing
@@ -1151,6 +1152,60 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
     print(f"  DONE {rebound} order(s) rebound onto nursery WV tax(es); every order total unchanged")
 
 
+def clear_foreign_fiscal_positions(models, uid, args, company_id):
+    """Take open nursery orders off another company's fiscal position (GOL-4185).
+
+    While the nursery was a branch its orders picked up the farm's auto-applied "Domestic"
+    position. Once it is detached Odoo refuses to invoice such an order ("no company crossover is
+    allowed"), so its pay link and its ship-time invoice fail. Found by the books gate on a prod
+    clone, 2026-12-16: 299 of 346 open orders.
+
+    The nursery has no fiscal positions and needs none, so the field is cleared, which is what a
+    new nursery order gets. It only chooses taxes when a line is added, so no total should move;
+    that is checked for every order, and any that moved stops the run.
+    """
+    owners = call(models, uid, "account.fiscal.position", "search_read", [[]], {"fields": ["company_id"]})
+    foreign = [p["id"] for p in owners if _m2o_id(p.get("company_id")) != company_id]
+    allowed = [company_id] + sorted({_m2o_id(p.get("company_id")) for p in owners} - {company_id, None})
+    context = ctx(company_id, allowed_company_ids=allowed)
+    totals = ["amount_untaxed", "amount_tax", "amount_total"]
+    before = call(
+        models,
+        uid,
+        "sale.order",
+        "search_read",
+        [
+            [
+                ("company_id", "=", company_id),
+                ("state", "in", ["draft", "sent", "sale"]),
+                ("fiscal_position_id", "in", foreign),
+            ]
+        ],
+        {"fields": ["name", *totals], "context": context},
+    )
+    if not before:
+        print("  SKIP fiscal positions - no open nursery order is on another company's")
+        return
+    ids = [o["id"] for o in before]
+    write_or_plan(
+        models,
+        uid,
+        args.dry_run,
+        "sale.order",
+        "write",
+        [ids, {"fiscal_position_id": False}],
+        {"context": context},
+        f"clear another company's fiscal position on {len(ids)} open order(s)",
+    )
+    if args.dry_run:
+        return
+    after = {o["id"]: o for o in call(models, uid, "sale.order", "read", [ids, totals], {"context": context})}
+    moved = [o["name"] for o in before if any(abs(after[o["id"]][f] - o[f]) >= 0.005 for f in totals)]
+    if moved:
+        fail(f"clearing the fiscal position changed the total of {', '.join(moved)}. Back to the board.")
+    print(f"  CLEARED another company's fiscal position on {len(ids)} open order(s); every total unchanged")
+
+
 def set_nursery_default_sale_tax(models, uid, args, company_id, state_id):
     """Point the nursery company + new-product default at its own WV state tax.
 
@@ -1453,6 +1508,8 @@ def run(models, uid, args):
         rebind_nursery_product_taxes(models, uid, args, nursery_id, state_id)
         print("\n== Open-order WV tax rebind (nursery) ==")
         rebind_open_order_lines(models, uid, args, nursery_id, state_id)
+        print("\n== Open-order fiscal positions (nursery) ==")
+        clear_foreign_fiscal_positions(models, uid, args, nursery_id)
         print("\n== Payment providers ==")
         repoint_providers(models, uid, args, nursery_id, journals["nursery"])
         print("\n== Payment method outstanding accounts (nursery) ==")
