@@ -761,33 +761,32 @@ class TestOpenOrderRebindPlan(unittest.TestCase):
 
     def test_swaps_mapped_tax_and_preserves_others(self):
         lines = [
-            {"id": 1, "order_id": [1, "S1"], "tax_id": [101]},
-            {"id": 2, "order_id": [2, "S2"], "tax_id": [101, 55]},  # keep the non-WV tax 55
-            {"id": 3, "order_id": [2, "S2"], "tax_id": [102]},
+            {"id": 1, "order_id": [1, "S1"], "tax_ids": [101]},
+            {"id": 2, "order_id": [2, "S2"], "tax_ids": [101, 55]},  # keep the non-WV tax 55
+            {"id": 3, "order_id": [2, "S2"], "tax_ids": [102]},
         ]
         plan = {p["line_id"]: p for p in mod.open_order_line_rebind_plan(lines, self.MAP)}
-        self.assertEqual(plan[1]["tax_id"], [201])
-        self.assertEqual(plan[2]["tax_id"], [55, 201])
-        self.assertEqual(plan[3]["tax_id"], [202])
-        self.assertEqual(plan[1]["old_tax_id"], [101])
+        self.assertEqual(plan[1]["tax_ids"], [201])
+        self.assertEqual(plan[2]["tax_ids"], [55, 201])
+        self.assertEqual(plan[3]["tax_ids"], [202])
 
     def test_no_op_when_already_nursery_or_unmapped(self):
         lines = [
-            {"id": 4, "order_id": [3, "S3"], "tax_id": [201]},  # already nursery
-            {"id": 5, "order_id": [3, "S3"], "tax_id": [999]},  # non-WV, nothing maps
-            {"id": 6, "order_id": [3, "S3"], "tax_id": []},  # no tax
+            {"id": 4, "order_id": [3, "S3"], "tax_ids": [201]},  # already nursery
+            {"id": 5, "order_id": [3, "S3"], "tax_ids": [999]},  # non-WV, nothing maps
+            {"id": 6, "order_id": [3, "S3"], "tax_ids": []},  # no tax
         ]
         self.assertEqual(mod.open_order_line_rebind_plan(lines, self.MAP), [])
 
     def test_dedupes_when_twin_already_present(self):
         # A line carrying both the farm tax and the nursery twin collapses to one.
-        lines = [{"id": 7, "order_id": [1, "S1"], "tax_id": [101, 201]}]
+        lines = [{"id": 7, "order_id": [1, "S1"], "tax_ids": [101, 201]}]
         plan = mod.open_order_line_rebind_plan(lines, self.MAP)
-        self.assertEqual(plan[0]["tax_id"], [201])
+        self.assertEqual(plan[0]["tax_ids"], [201])
 
 
 class TestRebindOpenOrderLines(unittest.TestCase):
-    """rebind_open_order_lines: per-order totals-match guard; revert + abort on any drift."""
+    """rebind_open_order_lines: same-rate check up front; abort on the first order whose totals move."""
 
     NURSERY = 3
     TAX_ROWS = [
@@ -797,11 +796,11 @@ class TestRebindOpenOrderLines(unittest.TestCase):
         {"id": 102, "name": mod.WV_MUNI_NAME, "company_id": [1, "f"]},
     ]
     LINES = [
-        {"id": 1, "order_id": [1, "S1"], "state": "draft", "tax_id": [101]},
-        {"id": 5, "order_id": [1, "S1"], "state": "draft", "tax_id": [999]},  # non-WV, untouched
-        {"id": 2, "order_id": [2, "S2"], "state": "sale", "tax_id": [101, 55]},
-        {"id": 3, "order_id": [2, "S2"], "state": "sale", "tax_id": [102]},
-        {"id": 4, "order_id": [3, "S3"], "state": "sale", "tax_id": [201]},  # already nursery
+        {"id": 1, "order_id": [1, "S1"], "state": "draft", "tax_ids": [101]},
+        {"id": 5, "order_id": [1, "S1"], "state": "draft", "tax_ids": [999]},  # non-WV, untouched
+        {"id": 2, "order_id": [2, "S2"], "state": "sale", "tax_ids": [101, 55]},
+        {"id": 3, "order_id": [2, "S2"], "state": "sale", "tax_ids": [102]},
+        {"id": 4, "order_id": [3, "S3"], "state": "sale", "tax_ids": [201]},  # already nursery
     ]
     ORDERS = {
         1: {"name": "S1", "state": "draft", "amount_untaxed": 100.0, "amount_tax": 6.0, "amount_total": 106.0},
@@ -818,6 +817,8 @@ class TestRebindOpenOrderLines(unittest.TestCase):
             seen.append((model, method, args, kwargs))
             if model == "account.tax" and method == "search_read":
                 return [dict(r) for r in rows]
+            if model == "account.tax" and method == "read":
+                return [dict(r) for r in rows if r["id"] in args[0]]
             if model == "sale.order.line" and method == "search_read":
                 return [dict(ln) for ln in self.LINES]
             if model == "sale.order" and method == "read":
@@ -825,7 +826,7 @@ class TestRebindOpenOrderLines(unittest.TestCase):
                 return [{"id": oid, **{f: state[oid].get(f) for f in fields}} for oid in ids]
             if model == "sale.order.line" and method == "write":
                 lid, vals = args[0][0], args[1]
-                ids = set(vals["tax_id"][0][2])
+                ids = set(vals["tax_ids"][0][2])
                 oid = line_order[lid]
                 if oid in drift and ids & {201, 202}:  # forward write to nursery -> simulate drift
                     state[oid]["amount_tax"] += 1.0
@@ -848,7 +849,7 @@ class TestRebindOpenOrderLines(unittest.TestCase):
     @staticmethod
     def _writes(seen):
         return [
-            (a[0][0], set(a[1]["tax_id"][0][2]))
+            (a[0][0], set(a[1]["tax_ids"][0][2]))
             for m, meth, a, kw in seen
             if m == "sale.order.line" and meth == "write"
         ]
@@ -860,7 +861,7 @@ class TestRebindOpenOrderLines(unittest.TestCase):
         self.assertIn((1, {201}), writes)
         self.assertIn((2, {55, 201}), writes)
         self.assertIn((3, {202}), writes)
-        # no revert (no write back to a farm tax)
+        # never a write back to a farm tax
         self.assertFalse([w for w in writes if w[1] & {101, 102}])
 
     def test_writes_are_scoped_to_the_nursery(self):
@@ -868,7 +869,8 @@ class TestRebindOpenOrderLines(unittest.TestCase):
         write_kw = [kw for m, meth, a, kw in seen if m == "sale.order.line" and meth == "write"]
         self.assertTrue(write_kw)
         for kw in write_kw:
-            self.assertEqual((kw or {}).get("context", {}).get("allowed_company_ids"), [self.NURSERY])
+            # The nursery is the working company; the farm is there only so its tax can be read.
+            self.assertEqual((kw or {}).get("context", {}).get("allowed_company_ids"), [self.NURSERY, 1])
 
     def test_skip_confirmed_leaves_confirmed_orders_untouched(self):
         seen, exc = self._apply(argv=["--skip-confirmed-order-rebind"])
@@ -876,19 +878,17 @@ class TestRebindOpenOrderLines(unittest.TestCase):
         written_lines = {lid for lid, _ in self._writes(seen)}
         self.assertEqual(written_lines, {1})  # only the draft order's line
 
-    def test_totals_drift_reverts_offending_order_and_aborts(self):
-        # Order 1 (draft, processed first) is clean; order 2 drifts -> revert order 2, abort.
-        seen, exc = self._apply(drift={2})
+    def test_totals_drift_aborts_without_touching_later_orders(self):
+        seen, exc = self._apply(drift={1})
         self.assertIsInstance(exc, SystemExit)
-        writes = self._writes(seen)
-        # order 1 committed forward, never reverted
-        self.assertIn((1, {201}), writes)
-        self.assertFalse([w for w in writes if w[0] == 1 and w[1] & {101, 102}])
-        # order 2 lines written forward THEN reverted to the farm tax
-        self.assertIn((2, {55, 201}), writes)
-        self.assertIn((3, {202}), writes)
-        self.assertIn((2, {55, 101}), writes)  # revert line 2
-        self.assertIn((3, {102}), writes)  # revert line 3
+        self.assertEqual(self._writes(seen), [(1, {201})])  # order 2 never written, no write-back attempted
+
+    def test_different_rate_is_refused_before_any_write(self):
+        for field, value in (("amount", 7.0), ("amount_type", "fixed"), ("price_include", True)):
+            rows = [dict(r, **({field: value} if r["id"] == 201 else {})) for r in self.TAX_ROWS]
+            seen, exc = self._apply(tax_rows=rows)
+            self.assertIsInstance(exc, SystemExit, field)
+            self.assertEqual(self._writes(seen), [], field)
 
     def test_dry_run_writes_nothing(self):
         seen, exc = self._apply(argv=["--dry-run"])

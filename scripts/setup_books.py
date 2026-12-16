@@ -17,9 +17,9 @@ Order of operations:
   7. product-category income/expense defaults (ir.default) and per-category income account
   8. nursery WV sales tax, default sale tax, product tax rebind, then rebind any OPEN
      nursery order line (draft + confirmed) off the farm's WV tax onto the nursery's own
-     of the same name/rate — each order's totals must be unchanged or the order is
-     reverted and the run fails (GOL-4247 item 3; --skip-confirmed-order-rebind drops the
-     confirmed orders)
+     of the same name/rate — refused up front if the two taxes differ in rate, and the run
+     stops at the first order whose totals move (GOL-4247 item 3;
+     --skip-confirmed-order-rebind drops the confirmed orders)
   9. repoint nursery Stripe payment providers to the nursery STRP journal, then repoint
      any nursery payment-method-line outstanding account off the farm's chart (onto the
      company-3 twin, else cleared to the journal default), then verify the routing
@@ -80,6 +80,8 @@ WV_TAX_GROUP_NAME = "WV Sales Tax"
 # WV records left on a product during the nursery rebind (mirrors
 # grove_headless.hooks.WV_KEEP_NAMES): the state + municipal names.
 WV_KEEP_NAMES = (WV_STATE_NAME, WV_MUNI_NAME)
+# What must match between a farm tax and its nursery twin for a swap to leave order totals alone.
+TAX_RATE_FIELDS = ("amount", "amount_type", "price_include")
 # res.company account pointers that a chart install fills, but that still resolve
 # to the farm (company 1) until the nursery owns its own chart. Rebound to the
 # company-3 account of the same code (GOL-4215, item 3 — the "B3 pointers").
@@ -259,7 +261,7 @@ def open_order_line_rebind_plan(lines: list[dict], tax_map: dict) -> list[dict]:
     """Swap a foreign (farm) WV tax for the nursery's own on each open order line.
 
     GOL-4247 item 3 (board ruling 2026-12-12). ``lines`` are sale.order.line rows
-    carrying ``id``, ``order_id`` and the raw ``tax_id`` id list; ``tax_map`` maps a
+    carrying ``id``, ``order_id`` and the raw ``tax_ids`` id list; ``tax_map`` maps a
     foreign WV sale-tax id (the farm's WV state / municipal tax) to the nursery's own
     tax of the SAME name and rate. For every line that carries a mapped tax, that tax
     id is replaced in place with the nursery twin; every other tax on the line (non-WV
@@ -272,7 +274,7 @@ def open_order_line_rebind_plan(lines: list[dict], tax_map: dict) -> list[dict]:
     """
     plan = []
     for ln in lines:
-        current = [t for t in (ln.get("tax_id") or [])]
+        current = [t for t in (ln.get("tax_ids") or [])]
         new = []
         changed = False
         for t in current:
@@ -286,8 +288,7 @@ def open_order_line_rebind_plan(lines: list[dict], tax_map: dict) -> list[dict]:
                 {
                     "line_id": ln["id"],
                     "order_id": _m2o_id(ln.get("order_id")),
-                    "old_tax_id": sorted(current),
-                    "tax_id": sorted(new),
+                    "tax_ids": sorted(new),
                 }
             )
     return plan
@@ -989,16 +990,23 @@ def _wv_order_rebind_tax_map(models, uid, company_id) -> dict:
         "account.tax",
         "search_read",
         [[("name", "in", list(WV_KEEP_NAMES)), ("type_tax_use", "=", "sale")]],
-        {"fields": ["name", "company_id"], "context": {"active_test": False}},
+        {"fields": ["name", "company_id", *TAX_RATE_FIELDS], "context": {"active_test": False}},
     )
-    nursery_by_name = {r["name"]: r["id"] for r in rows if _m2o_id(r.get("company_id")) == company_id}
+    nursery_by_name = {r["name"]: r for r in rows if _m2o_id(r.get("company_id")) == company_id}
     out = {}
     for r in rows:
         if _m2o_id(r.get("company_id")) == company_id:
             continue
         twin = nursery_by_name.get(r["name"])
-        if twin:
-            out[r["id"]] = twin
+        if not twin:
+            continue
+        differs = [f for f in TAX_RATE_FIELDS if r.get(f) != twin.get(f)]
+        if differs:
+            fail(
+                f"tax {r['id']} and its nursery twin {twin['id']} ({r['name']!r}) differ in {', '.join(differs)}; "
+                "swapping them would change order totals. Nothing was rebound."
+            )
+        out[r["id"]] = twin["id"]
     return out
 
 
@@ -1014,11 +1022,13 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
 
     The board approved rewriting the confirmed orders ONLY on the condition that each
     order's untaxed/tax/total is unchanged before vs. after; any drift means no prod and
-    back to the board. XML-RPC has no cross-call savepoint, so the guard is enforced
-    per order: write the order's lines, re-read its totals, and the instant a total
-    moves, REVERT that order's lines and ``fail()`` — earlier orders that matched stay
-    committed (they are correct), and no later order is touched. Draft orders are rebound
-    the same way; ``--skip-confirmed-order-rebind`` leaves the confirmed orders alone.
+    back to the board. A moved total cannot be undone here: XML-RPC has no cross-call
+    savepoint, and once the nursery is detached Odoo refuses to write the farm's tax back.
+    So the swap is refused up front unless both taxes have the same rate
+    (``_wv_order_rebind_tax_map``), and each order's totals are still re-read after its
+    write: the first one that moves stops the run, with no later order touched. Draft
+    orders are rebound the same way; ``--skip-confirmed-order-rebind`` leaves the confirmed
+    orders alone.
     """
     if not state_id:
         print("  NOTE nursery WV state tax not resolved (dry-run); skipping open-order rebind")
@@ -1028,6 +1038,13 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
         print("  SKIP open-order rebind - no foreign WV sale tax maps to a nursery twin")
         return
     foreign_ids = sorted(tax_map)
+    # Read and write as a session that may see the farm's taxes too. Under the nursery alone the
+    # account.tax record rule hides them, so a line on the farm's tax reads back as untaxed and the
+    # whole rebind is silently skipped. The nursery stays first: it is the company being worked on.
+    owners = call(
+        models, uid, "account.tax", "read", [foreign_ids, ["company_id"]], {"context": {"active_test": False}}
+    )
+    allowed = [company_id] + sorted({_m2o_id(t["company_id"]) for t in owners} - {company_id})
     lines = call(
         models,
         uid,
@@ -1036,11 +1053,14 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
         [
             [
                 ("order_id.company_id", "=", company_id),
-                ("tax_id", "in", foreign_ids),
+                ("tax_ids", "in", foreign_ids),
                 ("state", "in", ["draft", "sent", "sale", "done"]),
             ]
         ],
-        {"fields": ["order_id", "tax_id", "state"], "context": ctx(company_id, active_test=False)},
+        {
+            "fields": ["order_id", "tax_ids", "state"],
+            "context": ctx(company_id, allowed_company_ids=allowed, active_test=False),
+        },
     )
     plan = open_order_line_rebind_plan(lines, tax_map)
     if not plan:
@@ -1056,7 +1076,7 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
         "sale.order",
         "read",
         [order_ids, ["name", "state", "amount_untaxed", "amount_tax", "amount_total"]],
-        {"context": ctx(company_id)},
+        {"context": ctx(company_id, allowed_company_ids=allowed)},
     )
     by_id = {o["id"]: o for o in orders}
     drafts = [oid for oid in order_ids if by_id.get(oid, {}).get("state") in ("draft", "sent")]
@@ -1092,8 +1112,8 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
                 uid,
                 "sale.order.line",
                 "write",
-                [[upd["line_id"]], {"tax_id": [(6, 0, upd["tax_id"])]}],
-                {"context": ctx(company_id)},
+                [[upd["line_id"]], {"tax_ids": [(6, 0, upd["tax_ids"])]}],
+                {"context": ctx(company_id, allowed_company_ids=allowed)},
             )
         after = call(
             models,
@@ -1101,23 +1121,14 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
             "sale.order",
             "read",
             [[oid], ["amount_untaxed", "amount_tax", "amount_total"]],
-            {"context": ctx(company_id)},
+            {"context": ctx(company_id, allowed_company_ids=allowed)},
         )[0]
         deltas = {
             f: round((after.get(f) or 0.0) - (before.get(f) or 0.0), 2)
             for f in ("amount_untaxed", "amount_tax", "amount_total")
         }
         if any(abs(d) >= 0.01 for d in deltas.values()):
-            for upd in by_order[oid]:
-                call(
-                    models,
-                    uid,
-                    "sale.order.line",
-                    "write",
-                    [[upd["line_id"]], {"tax_id": [(6, 0, upd["old_tax_id"])]}],
-                    {"context": ctx(company_id)},
-                )
-            print(f"  FAIL order {before.get('name')} (id={oid}) totals moved on rebind -> REVERTED:")
+            print(f"  FAIL order {before.get('name')} (id={oid}) totals moved on rebind; it has NOT been put back:")
             print(
                 f"    before untaxed={before.get('amount_untaxed')} tax={before.get('amount_tax')} "
                 f"total={before.get('amount_total')}"
@@ -1127,8 +1138,9 @@ def rebind_open_order_lines(models, uid, args, company_id, state_id):
                 f"total={after.get('amount_total')}  deltas={deltas}"
             )
             fail(
-                "open-order WV rebind changed an order total (GOL-4247 item 3). The offending order was "
-                "reverted and no further orders were touched. Back to the board per the 2026-12-12 ruling."
+                "open-order WV rebind changed an order total (GOL-4247 item 3). That order keeps the nursery tax: "
+                "Odoo refuses to return a farm tax to a detached nursery's order. No further orders were touched. "
+                "Back to the board per the 2026-12-12 ruling."
             )
         print(
             f"  OK order {before.get('name')} (id={oid}, state={before.get('state')}): "
