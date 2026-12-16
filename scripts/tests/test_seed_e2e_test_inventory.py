@@ -30,10 +30,12 @@ def _fixture(key):
 
 
 class TestFixtureTable(unittest.TestCase):
-    def test_three_fixtures_with_unique_keys_and_skus(self):
+    RULE_KEYS = ("pickup_only", "exempt_bundle", "chestnut")
+
+    def test_fixtures_have_unique_keys_and_skus(self):
         keys = [f["key"] for f in mod.FIXTURES]
         skus = [f["sku"] for f in mod.FIXTURES]
-        self.assertEqual(sorted(keys), ["bareroot", "plants", "potted"])
+        self.assertEqual(sorted(keys), sorted(["bareroot", "plants", "potted", *self.RULE_KEYS]))
         self.assertEqual(len(set(keys)), len(keys))
         self.assertEqual(len(set(skus)), len(skus))
 
@@ -75,6 +77,20 @@ class TestFixtureTable(unittest.TestCase):
         # name reds qa-photos.spec.ts on a "Photo coming soon" placeholder.
         for f in mod.FIXTURES:
             self.assertTrue(f["name"].startswith("AAA QA E2E "), f["name"])
+
+    def test_rule_fixtures_sort_after_every_fixture_the_other_specs_pick(self):
+        # findProductByCta takes the first match in name order; a rule fixture ahead of the
+        # others would put a restricted or pickup-only tree in every checkout spec.
+        first = [f["name"] for f in mod.FIXTURES if f["key"] not in self.RULE_KEYS]
+        for key in self.RULE_KEYS:
+            self.assertGreater(_fixture(key)["name"], max(first))
+            self.assertNotIn("bareroot", _fixture(key)["name"].lower())
+
+    def test_rule_fixtures_carry_the_flag_their_spec_needs(self):
+        self.assertTrue(_fixture("pickup_only")["fields"]["grove_pickup_only"])
+        self.assertTrue(_fixture("exempt_bundle")["fields"]["grove_compliance_exempt"])
+        self.assertFalse(_fixture("chestnut")["fields"]["grove_compliance_exempt"])
+        self.assertIn("Castanea", _fixture("chestnut")["fields"]["grove_botanical_name"])
 
     def test_plants_fixture_never_sorts_ahead_of_the_gate_fixtures(self):
         # /shop is name-asc and grove-sites findProductByCta (apps/nursery/e2e/
