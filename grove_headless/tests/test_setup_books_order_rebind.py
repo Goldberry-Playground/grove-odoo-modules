@@ -97,7 +97,7 @@ class TestSetupBooksOrderRebind(TransactionCase):
         self.assertEqual(order.order_line.tax_ids, self.farm_tax)
         return order
 
-    def _rebind(self, *argv):
+    def _run_step(self, step, *argv):
         def orm_call(_models, uid, model, method, args, kwargs=None):
             kwargs = dict(kwargs or {})
             records = self.env[model].with_user(uid).with_context(**kwargs.pop("context", {}))
@@ -109,9 +109,29 @@ class TestSetupBooksOrderRebind(TransactionCase):
             return result
 
         with mock.patch.object(self.script, "call", orm_call), mock.patch("builtins.print"):
-            self.script.rebind_open_order_lines(
-                object(), self.operator.id, self.script.parse_args(list(argv)), self.nursery.id, self.nursery_tax.id
-            )
+            step(object(), self.operator.id, self.script.parse_args(list(argv)))
+
+    def _rebind(self, *argv):
+        self._run_step(
+            lambda models, uid, args: self.script.rebind_open_order_lines(
+                models, uid, args, self.nursery.id, self.nursery_tax.id
+            ),
+            *argv,
+        )
+
+    def _clear_fiscal_positions(self, *argv):
+        self._run_step(
+            lambda models, uid, args: self.script.clear_foreign_fiscal_positions(models, uid, args, self.nursery.id),
+            *argv,
+        )
+
+    def _leave_order_on(self, company):
+        """Put the order on ``company``'s fiscal position, as the detach leaves it."""
+        position = self.env["account.fiscal.position"].create({"name": "Domestic", "company_id": company.id})
+        self.env.flush_all()
+        self.env.cr.execute("UPDATE sale_order SET fiscal_position_id = %s WHERE id = %s", (position.id, self.order.id))
+        self.env.invalidate_all()
+        return position
 
     def test_line_moves_to_the_nursery_tax_and_totals_hold(self):
         self._rebind()
@@ -128,3 +148,22 @@ class TestSetupBooksOrderRebind(TransactionCase):
             self._rebind()
         self.assertEqual(self.order.order_line.tax_ids, self.farm_tax)
         self.assertEqual(self.order.amount_total, 106)
+
+    def test_order_leaves_the_farms_fiscal_position_and_totals_hold(self):
+        # With it, Odoo refuses to invoice the order once the nursery is detached, so its pay link dies.
+        position = self._leave_order_on(self.farm)
+        self.assertEqual(self.order._prepare_invoice()["fiscal_position_id"], position.id)
+        self._clear_fiscal_positions()
+        self.assertFalse(self.order.fiscal_position_id)
+        self.assertFalse(self.order._prepare_invoice()["fiscal_position_id"])
+        self.assertEqual((self.order.amount_untaxed, self.order.amount_tax, self.order.amount_total), (100, 6, 106))
+
+    def test_clearing_fiscal_positions_dry_run_writes_nothing(self):
+        position = self._leave_order_on(self.farm)
+        self._clear_fiscal_positions("--dry-run")
+        self.assertEqual(self.order.fiscal_position_id, position)
+
+    def test_the_nurserys_own_fiscal_position_is_kept(self):
+        position = self._leave_order_on(self.nursery)
+        self._clear_fiscal_positions()
+        self.assertEqual(self.order.fiscal_position_id, position)
