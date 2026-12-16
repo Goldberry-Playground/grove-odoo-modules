@@ -1,6 +1,14 @@
+import importlib.util
+from pathlib import Path
+from unittest import mock
+
 from odoo import Command
 from odoo.addons.grove_schedule_f.models import res_company as rc
+from odoo.exceptions import UserError
 from odoo.tests import TransactionCase, tagged
+from odoo.tools import mute_logger
+
+MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "19.0.1.1.3" / "end-migrate.py"
 
 
 @tagged("grove_schedule_f", "post_install", "-at_install")
@@ -155,3 +163,61 @@ class TestDetachedTechnicalAccounts(TransactionCase):
         self.assertTrue(result["company_fields_repointed"])
         suspense = self.nursery.account_journal_suspense_account_id
         self.assertIn(self.nursery.id, suspense.company_ids.ids)
+
+    def _name_the_nursery(self, company=None):
+        """Give ``company`` the name the migration looks for, taking it from any company that has it.
+
+        SQL, like the detach itself: an ORM rename also writes the company's partner, which the planted
+        farm pointers make Odoo refuse.
+        """
+        self.env.flush_all()
+        self.env.cr.execute(
+            "UPDATE res_company SET name = name || ' ' || id::text || ' (other)' WHERE name = 'At The Grove Nursery'"
+        )
+        if company:
+            self.env.cr.execute("UPDATE res_company SET name = 'At The Grove Nursery' WHERE id = %s", (company.id,))
+        self.env.invalidate_all()
+
+    def _migrate(self):
+        spec = importlib.util.spec_from_file_location("grove_schedule_f_end_migrate", MIGRATION)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.env.flush_all()
+        module.migrate(self.env.cr, "19.0.1.1.2")
+        self.env.invalidate_all()
+
+    def _new_customer(self):
+        """What checkout does for a first-time buyer."""
+        customer = (
+            self.env["res.partner"]
+            .with_company(self.nursery)
+            .create({"name": "First-time Buyer", "company_id": self.nursery.id})
+        )
+        self.env.flush_all()
+        return customer
+
+    def test_upgrade_lets_the_detached_nursery_take_new_customers(self):
+        self._name_the_nursery(self.nursery)
+        with self.assertRaises(UserError), self.env.cr.savepoint():
+            self._new_customer()
+        self._migrate()
+        customer = self._new_customer().with_company(self.nursery)
+        for fname in rc.DETACHED_PARTNER_DEFAULT_FIELDS:
+            self.assertIn(self.nursery.id, customer[fname].company_ids.ids, fname)
+
+    def test_upgrade_leaves_a_nursery_that_is_still_a_branch_alone(self):
+        self._name_the_nursery()
+        self.env["res.company"].create({"name": "At The Grove Nursery", "parent_id": self.farm.id})
+        with mock.patch.object(type(self.farm), "grove_provision_detached_technical_accounts") as provision:
+            self._migrate()
+        provision.assert_not_called()
+
+    def test_upgrade_survives_a_provisioning_failure(self):
+        self._name_the_nursery(self.nursery)
+        with (
+            mock.patch.object(
+                type(self.farm), "grove_provision_detached_technical_accounts", side_effect=UserError("x")
+            ),
+            mute_logger("grove_schedule_f_end_migrate"),
+        ):
+            self._migrate()
