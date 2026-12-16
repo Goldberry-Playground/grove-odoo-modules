@@ -18,6 +18,7 @@ and the loud failure when a blocked component has no substitute.
 import importlib.util
 import os
 import unittest
+from unittest import mock
 
 _MODULE_PATH = os.path.join(os.path.dirname(__file__), "..", "models", "bundle_substitution.py")
 _spec = importlib.util.spec_from_file_location("grove_bundle_substitution", _MODULE_PATH)
@@ -81,8 +82,55 @@ class TestSwapsForState(unittest.TestCase):
     def test_blocked_component_without_substitute_fails_loud(self):
         # Cornus (dogwood) is blocked into FL but no substitute is defined — the
         # "ships everywhere" promise can't be kept, so we fail loud, not silently.
-        with self.assertRaises(ValueError):
+        with self.assertRaises(bs.UnsatisfiableSubstitution):
             bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
+
+
+class TestDestinationAwareSubstitute(unittest.TestCase):
+    """GOL-2975 AC#3 — substitute selection must be destination-aware.
+
+    The substitute map is keyed by offending taxon alone, so a substitute can
+    carry its own carve-out that overlaps the destination. The engine must never
+    silently swap one blocked taxon for another that is itself blocked there; it
+    fails loud so the GOL-2952 item-2 policy switch can decide block-vs-disclose.
+    """
+
+    def test_substitute_blocked_at_destination_is_not_silently_swapped(self):
+        # Construct the structural bug: map Castanea's substitute to a taxon that
+        # is ITSELF blocked at the destination. At FL both castanea and cornus are
+        # blocked (plant_compliance.CARVE_OUTS), so a castanea->Cornus substitute
+        # shipping to FL would move the block, not clear it.
+        poisoned = {"castanea": bs.Substitute("Cornus florida", "Flowering Dogwood", native=True)}
+        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
+            with self.assertRaises(bs.UnsatisfiableSubstitution):
+                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+
+    def test_no_swap_is_emitted_when_substitute_is_blocked(self):
+        # Beyond raising: assert no partial ComponentSwap to the blocked substitute
+        # leaks out — a silent swap is the exact failure mode this guards against.
+        poisoned = {"castanea": bs.Substitute("Cornus florida", "Flowering Dogwood", native=True)}
+        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
+            try:
+                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+            except bs.UnsatisfiableSubstitution:
+                pass
+            else:
+                self.fail("expected UnsatisfiableSubstitution, got a silent swap")
+
+    def test_compliant_substitute_still_swaps_at_the_same_destination(self):
+        # Guard must not over-fire: the real Castanea->Carya ovata map clears FL
+        # (Carya is only blocked AZ/NM), so the swap still happens as before.
+        swaps = bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+        self.assertEqual(len(swaps), 1)
+        self.assertEqual(swaps[0].substitute_botanical, "Carya ovata")
+
+    def test_unparseable_substitute_fails_loud(self):
+        # A substitute whose botanical can't be parsed can't be verified against
+        # the gate, so it must fail loud rather than ship unverified.
+        poisoned = {"castanea": bs.Substitute("", "Mystery Filler", native=True)}
+        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
+            with self.assertRaises(bs.UnsatisfiableSubstitution):
+                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
 
 
 class TestEffectiveComposition(unittest.TestCase):
