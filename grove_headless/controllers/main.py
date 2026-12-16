@@ -1502,6 +1502,11 @@ class GroveHeadlessAPI(http.Controller):
                 data["department"] = _product_department(product)
                 data["variant_count"] = len(product.product_variant_ids)
                 data["cultivar_count"] = _cultivar_count(product)
+                # Only a bareroot variant can be pre-ordered, so the card needs to know one
+                # exists to say "Pre-order" instead of "Sold out" or "In stock".
+                data["has_bareroot"] = any(
+                    v.grove_effective_shipping_tier == "bareroot" for v in product.product_variant_ids
+                )
                 # GOL-2587: fulfillment/compliance flags so the storefront can
                 # hide the state notice (exempt) and reuse the potted pickup-only
                 # UI (pickup_only). Iris follow-up wires the render.
