@@ -235,5 +235,107 @@ class TestPackingSlipNote(unittest.TestCase):
         self.assertIn("Flowering Dogwood", note)
 
 
+class TestEvaluateBundleForState(unittest.TestCase):
+    """GOL-2952 item 1 checkout decision: a bundle is judged by the UNION of its
+    DECLARED component taxa, never its own botanical string, never a phantom BoM."""
+
+    # Mountain Mama's published composition (Josh 2026-12-18): 2 chestnut, 2
+    # pawpaw, 1 redbud. Quantities are irrelevant to the compliance union, so the
+    # declared list the engine sees is one (botanical, label) per unit.
+    MOUNTAIN_MAMA = [
+        ("Castanea dentata", "American Chestnut"),
+        ("Castanea dentata", "American Chestnut"),
+        ("Asimina triloba", "Pawpaw"),
+        ("Asimina triloba", "Pawpaw"),
+        ("Cercis canadensis", "Redbud"),
+    ]
+    # Heirloom Fruit: 2 pear, 2 persimmon, 1 redbud. Persimmon (Diospyros) carries
+    # a carve-out into CA ONLY, and CA is not a green destination — so this bundle
+    # ships to every green state yet correctly refuses into CA (a latent, non-green
+    # restriction). Pear/redbud carry no carve-out anywhere.
+    HEIRLOOM_FRUIT = [
+        ("Pyrus communis", "Pear"),
+        ("Pyrus communis", "Pear"),
+        ("Diospyros virginiana", "American Persimmon"),
+        ("Diospyros virginiana", "American Persimmon"),
+        ("Cercis canadensis", "Redbud"),
+    ]
+    # Only taxa that carry NO carve-out in ANY state: pawpaw, redbud, pear, white
+    # oak, black walnut. This is the AC's "bundle of only unrestricted taxa".
+    ALL_CLEAR = [
+        ("Asimina triloba", "Pawpaw"),
+        ("Cercis canadensis", "Redbud"),
+        ("Pyrus communis", "Pear"),
+        ("Quercus alba", "White Oak"),
+        ("Juglans nigra", "Black Walnut"),
+    ]
+
+    def test_chestnut_bundle_refused_into_florida(self):
+        # Castanea is blocked into FL with no board-approved swap -> hard refusal,
+        # and the message names the chestnut (the offending component), not a
+        # vague "we can't confirm this item" string.
+        decision = bs.evaluate_bundle_for_state(self.MOUNTAIN_MAMA, "FL", "Florida")
+        self.assertFalse(decision.ships)
+        self.assertIsNone(decision.composition)
+        self.assertIn("Castanea dentata", {r.botanical for r in decision.refused})
+        self.assertIn("Florida", decision.block_message)
+        self.assertIn("American Chestnut", decision.block_message)
+
+    def test_outcome_ignores_the_bundle_botanical_string(self):
+        # The defect GOL-2952 fixes: a copy edit to the bundle's grove_botanical_name
+        # could silently flip compliance. evaluate_bundle_for_state takes ONLY the
+        # declared components and never a bundle-level botanical string, so the
+        # refusal is driven by the declared Castanea regardless of what any string
+        # elsewhere says. Same components, same outcome, every time.
+        first = bs.evaluate_bundle_for_state(self.MOUNTAIN_MAMA, "FL", "Florida")
+        again = bs.evaluate_bundle_for_state(list(self.MOUNTAIN_MAMA), "FL", "Florida")
+        self.assertEqual(first.ships, again.ships)
+        self.assertFalse(first.ships)
+
+    def test_unrestricted_bundle_ships_to_every_destination(self):
+        # A bundle of only unrestricted taxa ships everywhere. A refusal can ONLY
+        # occur in REGULATED_STATES (every other state has no carve-out at all), so
+        # iterating all of those plus non-regulated reps proves it ships to all 32
+        # green destinations — none of these taxa carry any carve-out.
+        for state in sorted(bs.plant_compliance.REGULATED_STATES) + ["TN", "NC"]:
+            decision = bs.evaluate_bundle_for_state(self.ALL_CLEAR, state, state)
+            self.assertTrue(decision.ships, f"all-clear bundle should ship to {state}")
+            self.assertEqual(decision.refused, ())
+            self.assertIsNotNone(decision.composition)
+
+    def test_heirloom_fruit_ships_green_but_refuses_latent_non_green_ca(self):
+        # Persimmon's only carve-out is into CA, which is NOT a green destination.
+        # The bundle ships to the green regulated states (FL/IN/OH/WI) and refuses
+        # into CA — proving the gate reads the DECLARED component's own carve-out
+        # map, not a bundle string, and doesn't over-block green states.
+        for green in ("FL", "IN", "OH", "WI", "TN"):
+            self.assertTrue(
+                bs.evaluate_bundle_for_state(self.HEIRLOOM_FRUIT, green, green).ships,
+                f"Heirloom Fruit should ship to green state {green}",
+            )
+        ca = bs.evaluate_bundle_for_state(self.HEIRLOOM_FRUIT, "CA", "California")
+        self.assertFalse(ca.ships)
+        self.assertIn("American Persimmon", {r.label for r in ca.refused})
+
+    def test_dogwood_bundle_ships_with_approved_substitute_not_refused(self):
+        # A restricted component WITH a board-approved clearing swap ships (it is not
+        # refused): the dogwood in a FL bundle substitutes to serviceberry and the
+        # effective composition rides back for the packing slip / PDP disclosure.
+        decision = bs.evaluate_bundle_for_state(APPROVED_MIX, "FL", "Florida")
+        self.assertTrue(decision.ships)
+        self.assertEqual(decision.refused, ())
+        botanicals = {c["botanical"] for c in decision.composition["components"]}
+        self.assertIn("Amelanchier canadensis", botanicals)
+        self.assertNotIn("Cornus florida", botanicals)
+
+    def test_refusal_message_names_multiple_components(self):
+        decision = bs.evaluate_bundle_for_state(CHESTNUT_LINE, "OR", "Oregon")
+        self.assertFalse(decision.ships)
+        labels = {r.label for r in decision.refused}
+        self.assertEqual(labels, {"American Chestnut", "American Plum"})
+        self.assertIn("American Chestnut", decision.block_message)
+        self.assertIn("American Plum", decision.block_message)
+
+
 if __name__ == "__main__":
     unittest.main()

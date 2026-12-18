@@ -311,6 +311,105 @@ def effective_composition(components, state_code: str) -> dict:
     return {"state": state_code, "components": out_components, "swaps": swaps, "all_native": all_native}
 
 
+# ── Checkout decision (GOL-2952 items 1 & 2) ─────────────────────────────────
+# The checkout evaluates a bundle as the UNION of its DECLARED component taxa
+# (grove_bundle_component_ids, GOL-4334) — never the bundle's own
+# grove_botanical_name string, and never via a phantom mrp.bom (prod has none).
+# This is the single entry point the controller calls per bundle line.
+#
+# Live policy is BLOCK (board silent on DISCLOSE as of 2026-12-18): a declared
+# component that is restricted into the destination AND has no board-approved
+# compliant swap REFUSES the whole bundle line into that destination — the same
+# hard 400 the standalone carve-out gate returns — with a shopper-facing message
+# naming the offending component. A component that is restricted but HAS an
+# approved clearing swap does not refuse: it substitutes and ships, and the
+# effective composition rides back for the packing slip (and, for item 3's PDP
+# disclosure, the storefront renders the same composition from substitution_feed).
+# The BLOCK/DISCLOSE split in the spec is a FRONTEND render difference over the
+# same shippable composition, not a server ship/refuse difference, so there is no
+# policy flag here — the server decision is identical either way.
+
+
+class RefusedComponent(NamedTuple):
+    """A declared component that cannot ship compliantly into the destination."""
+
+    botanical: str
+    label: str
+
+
+class BundleDecision(NamedTuple):
+    """Outcome of evaluating a declared-composition bundle into one destination.
+
+    ``ships`` True  -> the bundle ships; ``composition`` is the effective (possibly
+                       substituted) carton from ``effective_composition``.
+    ``ships`` False -> at least one declared component is restricted with no
+                       board-approved compliant swap; ``refused`` names them and
+                       ``block_message`` is the shopper-facing 400 text. The
+                       checkout turns this into the same 400 as the carve-out gate.
+    """
+
+    ships: bool
+    composition: dict | None
+    refused: tuple["RefusedComponent", ...]
+    block_message: str | None
+
+
+def refused_components(components, state_code: str) -> list[RefusedComponent]:
+    """Declared components restricted into ``state_code`` with no approved swap.
+
+    Non-raising classifier that mirrors the refusal conditions ``swaps_for_state``
+    raises on, component-by-component: a component is refused iff its taxon is
+    blocked into the destination AND (no substitute rule exists, OR the rule is not
+    board-approved, OR no approved candidate itself clears the destination).
+    Empty/unparseable botanicals (curated "we pick for your region" contents) are
+    skipped exactly as the swap engine skips them — they declare no restricted
+    taxon, so they cannot refuse.
+    """
+    refused: list[RefusedComponent] = []
+    for botanical, label in components:
+        parsed = plant_compliance.parse_taxon(botanical)
+        if parsed is None:
+            continue
+        genus, species = parsed
+        if not plant_compliance.is_taxon_blocked(genus, species, state_code):
+            continue
+        rule = _rule_for(genus, species)
+        if rule is None or not rule.approved or _clearing_candidate(rule, state_code) is None:
+            refused.append(RefusedComponent(botanical, label))
+    return refused
+
+
+def _refusal_message(refused, state_label: str) -> str:
+    """Shopper-facing 400 text naming the component(s) that block the bundle."""
+    names = sorted({(r.label or r.botanical) for r in refused})
+    subject = names[0] if len(names) == 1 else (", ".join(names[:-1]) + f" and {names[-1]}")
+    verb = "is" if len(names) == 1 else "are"
+    return (
+        f"This bundle can't ship to {state_label}: the {subject} in it {verb} restricted "
+        f"there and we don't have a cleared substitute. Choose a different destination "
+        f"or remove it from your cart."
+    )
+
+
+def evaluate_bundle_for_state(components, state_code: str, state_label: str) -> BundleDecision:
+    """BLOCK-policy decision for one declared-composition bundle into a destination.
+
+    ``components`` is an iterable of ``(botanical_name, display_label)`` for the
+    bundle's DECLARED composition (GOL-4334); ``state_code`` is the canonical
+    2-letter USPS code; ``state_label`` is the shopper-facing state name for the
+    refusal message. Returns a :class:`BundleDecision`. Does not raise: a component
+    with no compliant carton becomes ``ships=False`` rather than an exception, so
+    the checkout always gets a decision it can turn into either a 400 or a shipped
+    line with a packing-slip substitution.
+    """
+    refused = tuple(refused_components(components, state_code))
+    if refused:
+        return BundleDecision(False, None, refused, _refusal_message(refused, state_label))
+    # No refusals -> every restricted component has an approved clearing swap, so
+    # effective_composition cannot raise UnsatisfiableSubstitution here.
+    return BundleDecision(True, effective_composition(components, state_code), (), None)
+
+
 def packing_slip_note(swaps, state_label: str) -> str:
     """Plain-text packing instruction for Josh, or ``""`` when nothing swaps.
 
