@@ -65,8 +65,15 @@ class RateFeedTests(unittest.TestCase):
         # PDP computes the effective bundle composition from one source of truth.
         substitution = self.feed["bundle_substitution"]
         self.assertEqual(substitution["schema"], 1)
-        self.assertEqual(substitution["substitutes"]["castanea"]["botanical"], "Carya ovata")
-        self.assertFalse(substitution["substitutes"]["prunus"]["native"])
+        # Only board-approved swaps ride the feed (GOL-2952): morus alba -> red
+        # mulberry (declared-only, GOL-4330) as a schema-1 object, and cornus ->
+        # an ordered native list. The unapproved chestnut/plum swaps are refusals,
+        # so they are absent here (the PDP shows them blocked via carve_outs).
+        self.assertEqual(substitution["substitutes"]["morus alba"]["botanical"], "Morus rubra")
+        self.assertTrue(substitution["substitutes"]["morus alba"]["require_declared"])
+        self.assertEqual(substitution["substitutes"]["cornus"][0]["label"], "Serviceberry")
+        self.assertNotIn("castanea", substitution["substitutes"])
+        self.assertNotIn("prunus", substitution["substitutes"])
 
     def test_zones_mirror_engine_table(self):
         # The feed must serve exactly what compute_shipping_rate prices with.
