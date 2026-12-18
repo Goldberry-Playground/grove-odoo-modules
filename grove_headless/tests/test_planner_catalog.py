@@ -242,7 +242,9 @@ class TestPlannerCatalogSerializer(GroveTaxFixtureMixin, TransactionCase):
         self.assertEqual(row["substitute_id"], 4242)
         # A genus with no defined substitute stays null even when the map is non-empty.
         persimmon = self._plant(grove_botanical_name="Diospyros virginiana")
-        self.assertIsNone(_serialize_planner_plant(persimmon, {"amelanchier": 4242}, has_stock_field=False)["substitute_id"])
+        self.assertIsNone(
+            _serialize_planner_plant(persimmon, {"amelanchier": 4242}, has_stock_field=False)["substitute_id"]
+        )
         # An UNAPPROVED swap (chestnut -> hickory, held per GOL-2952) is never
         # advertised by the planner: the engine refuses it, so there is no swap.
         chestnut = self._plant(grove_botanical_name="Castanea mollissima")

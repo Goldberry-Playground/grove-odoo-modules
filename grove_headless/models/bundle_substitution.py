@@ -354,8 +354,7 @@ def validate_substitutes() -> list[str]:
         for state in blocked_states:
             if _clearing_candidate(rule, state) is None:
                 problems.append(
-                    f"approved swap for {key!r} has no candidate that clears {state} "
-                    f"(a state where {key!r} is blocked)"
+                    f"approved swap for {key!r} has no candidate that clears {state} (a state where {key!r} is blocked)"
                 )
     return problems
 
