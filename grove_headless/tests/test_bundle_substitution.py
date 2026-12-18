@@ -1,4 +1,4 @@
-"""Tests for the per-state bundle component substitution engine (GOL-2237).
+"""Tests for the per-state bundle component substitution engine (GOL-2237/2952).
 
 ``models/bundle_substitution.py`` is pure Python (it only reaches into the
 equally pure ``plant_compliance``), so these are plain ``unittest`` cases with
@@ -9,10 +9,15 @@ Odoo addon package.
 The substitution is compliance-critical in the other direction from the block
 gate: a wrong entry either ships a restricted component into a prohibiting state
 (under the "bundles ship everywhere" banner) or drops a legal component. These
-tests pin the ratified Remembrance Grove behaviour — FL swaps chestnut only,
-WA/OR swap chestnut + American plum — the substitute-safety invariant, and the
-two easy regressions: the non-native jujube flipping ``all_native`` for WA/OR,
-and the loud failure when a blocked component has no substitute.
+tests pin the BOARD-APPROVED swap policy (Josh 2026-12-18):
+
+  * Morus alba (white mulberry) -> red mulberry — APPROVED.
+  * Cornus (dogwood) -> first of an ordered native list that clears — APPROVED.
+  * Castanea (chestnut) and Prunus (plum/peach) -> swaps DESIGNED but NOT
+    approved, so a bundle carrying them REFUSES into their restricted states
+    (``UnsatisfiableSubstitution``), keeping the GOL-2951 interim safeguard.
+
+plus the substitute-safety invariant and the destination-aware guard.
 """
 
 import importlib.util
@@ -26,138 +31,195 @@ bs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bs)
 
 
-# The ratified Remembrance Grove default composition: five natives, incl. the two
-# taxa that carry carve-outs (Castanea, Prunus). The other three are unrestricted
-# everywhere, so they must never be swapped in any test below.
-REMEMBRANCE = [
+# A bundle carrying the two APPROVED-swap taxa and three unrestricted natives.
+# Mountain Mama-ish: white mulberry (IN/OH/WI) + dogwood (FL) + three clears.
+# Deliberately avoids carrying any of dogwood's substitute candidates so a swap
+# can't collide with an existing component.
+APPROVED_MIX = [
+    ("Morus alba 'Maple Leaf'", "White Mulberry"),
+    ("Cornus florida", "Flowering Dogwood"),
+    ("Asimina triloba", "Pawpaw"),
+    ("Quercus alba", "White Oak"),
+    ("Juglans nigra", "Black Walnut"),
+]
+
+# The chestnut/plum line — both carry carve-outs whose swaps are NOT approved.
+CHESTNUT_LINE = [
     ("Castanea dentata", "American Chestnut"),
     ("Prunus americana", "American Plum"),
     ("Asimina triloba", "Pawpaw"),
-    ("Amelanchier canadensis", "Serviceberry"),
-    ("Cercis canadensis", "Eastern Redbud"),
 ]
 
 
 class TestSubstituteData(unittest.TestCase):
-    def test_every_substitute_clears_the_states_it_serves(self):
-        # A substitute is only valid if it itself ships to every state where the
-        # taxon it replaces is blocked — otherwise the swap just moves the block.
+    def test_every_approved_swap_clears_the_states_it_serves(self):
+        # Every APPROVED swap must have a candidate that itself ships to every
+        # state where the taxon it replaces is blocked — otherwise the swap just
+        # moves the block. Also pins that no candidate botanical is unparseable.
         self.assertEqual(bs.validate_substitutes(), [])
 
-    def test_feed_shape(self):
+    def test_feed_publishes_only_approved_swaps(self):
         feed = bs.substitution_feed()
-        self.assertEqual(feed["schema"], 1)
-        self.assertEqual(feed["substitutes"]["castanea"]["botanical"], "Carya ovata")
-        self.assertTrue(feed["substitutes"]["castanea"]["native"])
-        self.assertFalse(feed["substitutes"]["prunus"]["native"])
+        self.assertEqual(feed["schema"], 2)
+        subs = feed["substitutes"]
+        # Approved swaps are published with their ordered candidate list.
+        self.assertEqual(subs["morus alba"]["candidates"][0]["botanical"], "Morus rubra")
+        self.assertEqual(subs["cornus"]["candidates"][0]["label"], "Serviceberry")
+        self.assertEqual(len(subs["cornus"]["candidates"]), 5)
+        # Unapproved swaps are refusals, not substitutions — nothing to render.
+        self.assertNotIn("castanea", subs)
+        self.assertNotIn("prunus", subs)
 
 
-class TestSwapsForState(unittest.TestCase):
+class TestApprovedSwaps(unittest.TestCase):
     def test_default_state_needs_no_swaps(self):
-        # TN is green and regulates none of the five taxa.
-        self.assertEqual(bs.swaps_for_state(REMEMBRANCE, "TN"), [])
+        # TN is green and regulates none of the mix's taxa.
+        self.assertEqual(bs.swaps_for_state(APPROVED_MIX, "TN"), [])
 
-    def test_florida_swaps_chestnut_only(self):
-        swaps = bs.swaps_for_state(REMEMBRANCE, "FL")
-        self.assertEqual(len(swaps), 1)
-        self.assertEqual(swaps[0].original_botanical, "Castanea dentata")
-        self.assertEqual(swaps[0].substitute_botanical, "Carya ovata")
-        self.assertEqual(swaps[0].substitute_label, "Shagbark Hickory")
+    def test_florida_swaps_dogwood_to_first_clearing_native(self):
+        swaps = bs.swaps_for_state(APPROVED_MIX, "FL")
+        self.assertEqual(len(swaps), 1)  # only dogwood is blocked FL in this mix
+        self.assertEqual(swaps[0].original_botanical, "Cornus florida")
+        self.assertEqual(swaps[0].substitute_botanical, "Amelanchier canadensis")
+        self.assertEqual(swaps[0].substitute_label, "Serviceberry")
         self.assertTrue(swaps[0].substitute_native)
 
-    def test_washington_and_oregon_swap_chestnut_and_plum(self):
-        for state in ("WA", "OR"):
-            swaps = bs.swaps_for_state(REMEMBRANCE, state)
+    def test_white_mulberry_swaps_to_red_in_its_blocked_states(self):
+        for state in ("IN", "OH", "WI"):
+            swaps = bs.swaps_for_state(APPROVED_MIX, state)
             by_original = {sw.original_botanical: sw for sw in swaps}
-            self.assertEqual(set(by_original), {"Castanea dentata", "Prunus americana"}, state)
-            self.assertEqual(by_original["Castanea dentata"].substitute_label, "Shagbark Hickory", state)
-            self.assertEqual(by_original["Prunus americana"].substitute_botanical, "Ziziphus jujuba", state)
+            self.assertIn("Morus alba 'Maple Leaf'", by_original, state)
+            self.assertEqual(by_original["Morus alba 'Maple Leaf'"].substitute_botanical, "Morus rubra", state)
+            # Dogwood is only blocked FL, so it is NOT swapped into IN/OH/WI.
+            self.assertNotIn("Cornus florida", by_original, state)
+
+    def test_red_mulberry_sibling_species_is_never_itself_swapped(self):
+        # The species-keyed swap must not leak onto Morus rubra (red mulberry),
+        # which carries no carve-out.
+        self.assertEqual(bs.swaps_for_state([("Morus rubra", "Red Mulberry")], "IN"), [])
 
     def test_unparseable_component_is_left_alone(self):
-        components = [("", "Mystery Filler"), ("Castanea dentata", "American Chestnut")]
+        components = [("", "Mystery Filler"), ("Cornus florida", "Flowering Dogwood")]
         swaps = bs.swaps_for_state(components, "FL")
         self.assertEqual(len(swaps), 1)
-        self.assertEqual(swaps[0].original_botanical, "Castanea dentata")
+        self.assertEqual(swaps[0].original_botanical, "Cornus florida")
 
-    def test_blocked_component_without_substitute_fails_loud(self):
-        # Cornus (dogwood) is blocked into FL but no substitute is defined — the
-        # "ships everywhere" promise can't be kept, so we fail loud, not silently.
+
+class TestUnapprovedSwapsRefuse(unittest.TestCase):
+    """Josh 2026-12-18: chestnut and plum/peach keep today's refusal until the
+    board approves their swaps, even though the hickory/jujube swaps are defined
+    in the map (``approved=False``)."""
+
+    def test_chestnut_refuses_into_florida(self):
         with self.assertRaises(bs.UnsatisfiableSubstitution):
-            bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
+            bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+
+    def test_chestnut_and_plum_refuse_into_oregon(self):
+        with self.assertRaises(bs.UnsatisfiableSubstitution):
+            bs.swaps_for_state(CHESTNUT_LINE, "OR")
+
+    def test_unapproved_message_names_the_refusal_not_the_absence(self):
+        try:
+            bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "WA")
+        except bs.UnsatisfiableSubstitution as exc:
+            self.assertIn("not board-approved", str(exc))
+        else:
+            self.fail("expected UnsatisfiableSubstitution for an unapproved swap")
+
+    def test_chestnut_still_ships_where_unrestricted(self):
+        # GA regulates none of these, so no swap is needed and nothing refuses.
+        self.assertEqual(bs.swaps_for_state(CHESTNUT_LINE, "GA"), [])
+
+    def test_flipping_approved_true_turns_the_swap_on(self):
+        # Board approval is a one-line flip: with castanea approved, FL swaps to
+        # the defined hickory candidate (which clears FL) instead of refusing.
+        approved = bs.SubstituteRule(bs.SUBSTITUTES["castanea"].candidates, approved=True)
+        with mock.patch.dict(bs.SUBSTITUTES, {"castanea": approved}, clear=False):
+            swaps = bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+            self.assertEqual(swaps[0].substitute_botanical, "Carya ovata")
 
 
 class TestDestinationAwareSubstitute(unittest.TestCase):
-    """GOL-2975 AC#3 — substitute selection must be destination-aware.
+    """GOL-2975 AC#3 — substitute selection must be destination-aware, now across
+    an ordered candidate list: skip a candidate blocked (or unparseable) at the
+    destination and take the next; fail loud only when none clears."""
 
-    The substitute map is keyed by offending taxon alone, so a substitute can
-    carry its own carve-out that overlaps the destination. The engine must never
-    silently swap one blocked taxon for another that is itself blocked there; it
-    fails loud so the GOL-2952 item-2 policy switch can decide block-vs-disclose.
-    """
+    def test_candidate_blocked_at_destination_is_skipped_for_the_next(self):
+        # Poison cornus' first candidate with a taxon blocked at FL (castanea is
+        # blocked FL). The engine must skip it and ship the next clearing native.
+        poisoned = bs.SubstituteRule(
+            (bs.Substitute("Castanea dentata", "Chestnut", native=True),) + bs.SUBSTITUTES["cornus"].candidates,
+            approved=True,
+        )
+        with mock.patch.dict(bs.SUBSTITUTES, {"cornus": poisoned}, clear=False):
+            swaps = bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
+            self.assertEqual(swaps[0].substitute_botanical, "Amelanchier canadensis")
 
-    def test_substitute_blocked_at_destination_is_not_silently_swapped(self):
-        # Construct the structural bug: map Castanea's substitute to a taxon that
-        # is ITSELF blocked at the destination. At FL both castanea and cornus are
-        # blocked (plant_compliance.CARVE_OUTS), so a castanea->Cornus substitute
-        # shipping to FL would move the block, not clear it.
-        poisoned = {"castanea": bs.Substitute("Cornus florida", "Flowering Dogwood", native=True)}
-        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
+    def test_all_candidates_blocked_fails_loud(self):
+        poisoned = bs.SubstituteRule((bs.Substitute("Castanea dentata", "Chestnut", native=True),), approved=True)
+        with mock.patch.dict(bs.SUBSTITUTES, {"cornus": poisoned}, clear=False):
             with self.assertRaises(bs.UnsatisfiableSubstitution):
-                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+                bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
 
-    def test_no_swap_is_emitted_when_substitute_is_blocked(self):
-        # Beyond raising: assert no partial ComponentSwap to the blocked substitute
-        # leaks out — a silent swap is the exact failure mode this guards against.
-        poisoned = {"castanea": bs.Substitute("Cornus florida", "Flowering Dogwood", native=True)}
-        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
+    def test_no_swap_is_emitted_when_no_candidate_clears(self):
+        poisoned = bs.SubstituteRule((bs.Substitute("Castanea dentata", "Chestnut", native=True),), approved=True)
+        with mock.patch.dict(bs.SUBSTITUTES, {"cornus": poisoned}, clear=False):
             try:
-                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+                bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
             except bs.UnsatisfiableSubstitution:
                 pass
             else:
                 self.fail("expected UnsatisfiableSubstitution, got a silent swap")
 
-    def test_compliant_substitute_still_swaps_at_the_same_destination(self):
-        # Guard must not over-fire: the real Castanea->Carya ovata map clears FL
-        # (Carya is only blocked AZ/NM), so the swap still happens as before.
-        swaps = bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
-        self.assertEqual(len(swaps), 1)
-        self.assertEqual(swaps[0].substitute_botanical, "Carya ovata")
+    def test_unparseable_candidate_is_skipped(self):
+        poisoned = bs.SubstituteRule(
+            (bs.Substitute("", "Mystery", native=True),) + bs.SUBSTITUTES["cornus"].candidates,
+            approved=True,
+        )
+        with mock.patch.dict(bs.SUBSTITUTES, {"cornus": poisoned}, clear=False):
+            swaps = bs.swaps_for_state([("Cornus florida", "Flowering Dogwood")], "FL")
+            self.assertEqual(swaps[0].substitute_botanical, "Amelanchier canadensis")
 
-    def test_unparseable_substitute_fails_loud(self):
-        # A substitute whose botanical can't be parsed can't be verified against
-        # the gate, so it must fail loud rather than ship unverified.
-        poisoned = {"castanea": bs.Substitute("", "Mystery Filler", native=True)}
-        with mock.patch.dict(bs.SUBSTITUTES, poisoned, clear=False):
-            with self.assertRaises(bs.UnsatisfiableSubstitution):
-                bs.swaps_for_state([("Castanea dentata", "American Chestnut")], "FL")
+
+class TestSubstituteForPlannerFeed(unittest.TestCase):
+    def test_returns_first_candidate_only_for_approved_genus_swaps(self):
+        # Approved genus-level swap (cornus) resolves to its first candidate.
+        self.assertEqual(bs.substitute_for("cornus").botanical, "Amelanchier canadensis")
+        # Unapproved swaps are never advertised by the planner.
+        self.assertIsNone(bs.substitute_for("castanea"))
+        self.assertIsNone(bs.substitute_for("prunus"))
+        # Species-keyed swaps aren't resolvable from a bare genus.
+        self.assertIsNone(bs.substitute_for("morus"))
+        # A genus with no rule.
+        self.assertIsNone(bs.substitute_for("quercus"))
 
 
 class TestEffectiveComposition(unittest.TestCase):
     def test_default_composition_is_untouched_and_all_native(self):
-        comp = bs.effective_composition(REMEMBRANCE, "TN")
-        self.assertEqual([c["botanical"] for c in comp["components"]], [b for b, _ in REMEMBRANCE])
+        comp = bs.effective_composition(APPROVED_MIX, "TN")
+        self.assertEqual([c["botanical"] for c in comp["components"]], [b for b, _ in APPROVED_MIX])
         self.assertFalse(any(c["substituted"] for c in comp["components"]))
         self.assertTrue(comp["all_native"])
 
-    def test_florida_swaps_chestnut_keeps_plum_stays_native(self):
-        comp = bs.effective_composition(REMEMBRANCE, "FL")
+    def test_florida_swaps_dogwood_stays_native(self):
+        comp = bs.effective_composition(APPROVED_MIX, "FL")
         by_botanical = {c["botanical"]: c for c in comp["components"]}
-        self.assertIn("Carya ovata", by_botanical)
-        self.assertNotIn("Castanea dentata", by_botanical)
-        self.assertIn("Prunus americana", by_botanical)  # plum kept — Prunus clears FL
-        self.assertTrue(by_botanical["Carya ovata"]["substituted"])
-        self.assertEqual(by_botanical["Carya ovata"]["replaces_label"], "American Chestnut")
-        self.assertTrue(comp["all_native"])  # hickory is native, so the claim holds
+        self.assertIn("Amelanchier canadensis", by_botanical)
+        self.assertNotIn("Cornus florida", by_botanical)
+        self.assertTrue(by_botanical["Amelanchier canadensis"]["substituted"])
+        self.assertEqual(by_botanical["Amelanchier canadensis"]["replaces_label"], "Flowering Dogwood")
+        self.assertTrue(comp["all_native"])  # serviceberry is native
 
-    def test_oregon_swaps_both_and_drops_native_claim(self):
-        comp = bs.effective_composition(REMEMBRANCE, "OR")
+    def test_indiana_swaps_white_mulberry_to_red(self):
+        comp = bs.effective_composition(APPROVED_MIX, "IN")
         botanicals = {c["botanical"] for c in comp["components"]}
-        self.assertIn("Carya ovata", botanicals)
-        self.assertIn("Ziziphus jujuba", botanicals)
-        self.assertNotIn("Castanea dentata", botanicals)
-        self.assertNotIn("Prunus americana", botanicals)
-        self.assertFalse(comp["all_native"])  # jujube isn't NA-native -> soften copy
+        self.assertIn("Morus rubra", botanicals)
+        self.assertNotIn("Morus alba 'Maple Leaf'", botanicals)
+        self.assertTrue(comp["all_native"])
+
+    def test_restricted_component_without_approval_raises(self):
+        with self.assertRaises(bs.UnsatisfiableSubstitution):
+            bs.effective_composition(CHESTNUT_LINE, "FL")
 
 
 class TestPackingSlipNote(unittest.TestCase):
@@ -165,13 +227,12 @@ class TestPackingSlipNote(unittest.TestCase):
         self.assertEqual(bs.packing_slip_note([], "Tennessee"), "")
 
     def test_note_names_substitute_and_original(self):
-        swaps = bs.swaps_for_state(REMEMBRANCE, "OR")
-        note = bs.packing_slip_note(swaps, "Oregon")
-        self.assertIn("Oregon", note)
-        self.assertIn("Shagbark Hickory", note)
+        swaps = bs.swaps_for_state(APPROVED_MIX, "FL")
+        note = bs.packing_slip_note(swaps, "Florida")
+        self.assertIn("Florida", note)
+        self.assertIn("Serviceberry", note)
         self.assertIn("IN PLACE OF", note)
-        self.assertIn("American Chestnut", note)
-        self.assertIn("Jujube", note)
+        self.assertIn("Flowering Dogwood", note)
 
 
 if __name__ == "__main__":

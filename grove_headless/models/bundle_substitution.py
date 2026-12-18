@@ -1,27 +1,50 @@
-"""Per-state effective-component substitution for phantom-BOM bundles (GOL-2237).
+"""Per-state effective-component substitution for declared-composition bundles.
 
-Bundles (Kit / phantom-BOM products, e.g. the Remembrance Grove five-native
-collection) ship to EVERY green-list state — GOL-2132 exempts them from the
-per-product compliance block gate. This module is how they keep that promise:
-for a destination that restricts one of the bundle's default components, we ship
-a compliant *substitute* component instead of blocking the sale.
+Bundles (curated multi-plant collections, e.g. Mountain Mama / Heirloom Fruit /
+the Remembrance Grove five-native line) ship to EVERY green-list state — the
+GOL-2132 carve-out gate does not block a bundle line outright. This module is
+how they keep that promise compliantly: for a destination that restricts one of
+the bundle's declared components, we either ship a BOARD-APPROVED compliant
+substitute in its place, or — when no approved swap exists — refuse the bundle
+into that destination loudly (never silently ship a restricted taxon).
 
-Single source of truth: WHICH components must be swapped is derived from
-``plant_compliance`` — the same carve-out map the checkout blocks standalone
-lines with — so a bundle can never substitute for a taxon that isn't actually
-restricted, and can never silently fail to substitute one that is. This module
-only owns the SUBSTITUTES: what we ship in place of each restricted genus.
+Single source of truth for WHICH components are restricted: ``plant_compliance``
+— the same carve-out map the checkout blocks standalone lines with — so a bundle
+can never substitute for a taxon that isn't actually restricted, and can never
+silently fail to substitute one that is. This module owns only the SUBSTITUTES:
+what (if anything) the board has approved to ship in place of each restricted
+taxon.
 
-Worked example (Remembrance Grove default = five natives incl. Castanea
-[chestnut] + Prunus americana [American plum]):
+Board swap policy (GOL-2952, confirmed by Josh 2026-12-18)
+----------------------------------------------------------
+A restricted component is only ever swapped when the board has APPROVED a swap
+for that taxon. Two taxa are approved to substitute; two are explicitly held as
+refusals until the board signs off:
 
-  * FL     — Castanea blocked -> Shagbark Hickory; Prunus clear -> plum kept.
-  * WA/OR  — Castanea blocked -> Shagbark Hickory; Prunus blocked -> Jujube.
-  * everywhere else — the default five natives, no substitution at all.
+  * ``Morus alba`` (white mulberry, blocked IN/OH/WI) -> ``Morus rubra`` (red
+    mulberry). APPROVED.
+  * ``Cornus`` (dogwood, blocked FL) -> the first of an ORDERED native
+    candidate list that clears the destination: serviceberry, buttonbush,
+    spicebush, viburnum, redbud. APPROVED.
+  * ``Castanea`` (chestnut, blocked WA/OR/FL) -> shagbark hickory. DESIGNED
+    (GOL-2237) but NOT board-approved -> a chestnut bundle REFUSES into WA/OR/FL
+    today, exactly as the hand-applied interim safeguard (GOL-2951) does.
+  * ``Prunus`` (plum/peach, blocked WA/OR) -> jujube. DESIGNED but NOT approved
+    -> refuses into WA/OR today.
 
-Jujube (Ziziphus jujuba) is NOT North-American native, so a state that receives
-it can no longer be sold the "five natives" line — ``effective_composition``
-reports ``all_native`` so the storefront can soften that copy (GOL-2237 d4).
+The hickory and jujube swaps are kept in the map with ``approved=False`` rather
+than deleted, so (a) the GOL-2237 design and its substitute-safety validation
+are preserved, and (b) board approval is a one-line ``approved=True`` flip plus
+a re-run of the test suite, not a re-derivation. Until then ``swaps_for_state``
+raises ``UnsatisfiableSubstitution`` for them — the same "no compliant carton"
+signal the checkout turns into a refusal.
+
+Why this matters right now: this engine has never fired on prod because the only
+thing feeding it components was ``kit_bom.explode()`` and prod has zero
+``mrp.bom``. Once GOL-2952 declares bundle composition as data and the checkout
+feeds it here, the engine starts firing — so the approved/unapproved split is
+what stops a Florida order for a chestnut-led bundle from silently shipping
+hickory the instant that data lands.
 
 Pure Python, no Odoo imports (mirrors plant_compliance / shipping_zones): it
 unit-tests without a DB and mirrors byte-for-byte into the grove-sites PDP
@@ -47,42 +70,91 @@ except ImportError:  # loaded standalone (tests import by file path)
 
 
 class UnsatisfiableSubstitution(ValueError):
-    """A restricted bundle component cannot be swapped for a substitute that is
-    itself compliant at the destination.
+    """A restricted bundle component cannot be shipped compliantly into a state.
 
-    Raised in two cases (GOL-2975): no substitute is defined for the blocked
-    genus, or the mapped substitute is itself blocked/unparseable at the
-    destination. Subclasses ``ValueError`` so existing ``except ValueError``
-    callers (the checkout's best-effort wrapper) keep catching it unchanged,
-    while a distinct type lets the GOL-2952 item-2 policy switch treat "no
-    compliant carton is possible for this destination" as a hard, loud fail
-    rather than a silent default-ship or a silent blocked swap.
+    Raised whenever no compliant carton can be produced for the destination
+    (GOL-2975, extended by GOL-2952):
+
+      * no substitute is defined for the blocked taxon, or
+      * a substitute is defined but the board has NOT approved the swap
+        (``approved=False``) — we keep today's refusal, or
+      * every approved candidate substitute is itself blocked/unparseable at the
+        destination.
+
+    Subclasses ``ValueError`` so existing ``except ValueError`` callers (the
+    checkout's best-effort wrapper) keep catching it unchanged, while a distinct
+    type lets the GOL-2952 item-2 policy switch treat "no compliant carton is
+    possible for this destination" as a hard, loud fail rather than a silent
+    default-ship or a silent blocked swap.
     """
 
 
 class Substitute(NamedTuple):
-    """What we ship in place of a restricted genus."""
+    """One candidate we could ship in place of a restricted component."""
 
     botanical: str  # botanical name of the substitute component
     label: str  # shopper-facing common name
-    native: bool  # True if North-American native (drives the "five natives" copy)
+    native: bool  # True if North-American native (drives the "natives" copy)
+
+
+class SubstituteRule(NamedTuple):
+    """The swap policy for one restricted taxon.
+
+    ``candidates`` is ORDERED: ``swaps_for_state`` ships the first candidate that
+    itself clears the destination. ``approved`` is the board's sign-off — when
+    False the swap is held and the component refuses into its restricted states
+    (``UnsatisfiableSubstitution``) rather than substituting.
+    """
+
+    candidates: tuple[Substitute, ...]
+    approved: bool
 
 
 # ── Substitute map ───────────────────────────────────────────────────────────
-# Keyed by GENUS (matching the carve-out gate's granularity in plant_compliance).
-# A component is substituted iff ``plant_compliance.is_taxon_blocked`` says its
-# taxon can't ship to the destination; the entry here is only ever consulted for
-# a component that is already known to be blocked, so the value is simply "what
-# we ship instead". Every substitute MUST itself clear every state where the
-# original is blocked — ``validate_substitutes`` pins that, and the test suite
-# asserts it returns no problems.
-SUBSTITUTES: dict[str, Substitute] = {
-    # Castanea (chestnut) is blocked WA/OR/FL -> ship Shagbark Hickory, a native
-    # nut tree that clears all three (Carya is only restricted in AZ/NM).
-    "castanea": Substitute("Carya ovata", "Shagbark Hickory", native=True),
-    # Prunus (American plum) is blocked WA/OR -> ship Jujube. NOT NA-native, so a
-    # state that receives it loses the "five natives" claim.
-    "prunus": Substitute("Ziziphus jujuba", "Jujube", native=False),
+# Keyed by TAXON, most-specific-first (a ``"genus species"`` key is tried before
+# the bare ``"genus"`` key), mirroring ``plant_compliance._rule_for`` so a swap
+# is keyed at the same resolution the carve-out is written at — ``Morus alba``
+# substitutes while ``Morus rubra`` (the substitute itself) is untouched.
+#
+# A rule is only consulted for a component already known to be blocked at the
+# destination. Every APPROVED rule MUST have at least one candidate that clears
+# every state where the keyed taxon is blocked — ``validate_substitutes`` pins
+# that and the test suite asserts it returns no problems.
+SUBSTITUTES: dict[str, SubstituteRule] = {
+    # Morus alba (white mulberry) blocked IN/OH/WI -> red mulberry, which carries
+    # no carve-out. Board-approved 2026-12-18.
+    "morus alba": SubstituteRule(
+        (Substitute("Morus rubra", "Red Mulberry", native=True),),
+        approved=True,
+    ),
+    # Cornus (dogwood) blocked FL -> first native in Josh's ordered list that
+    # clears the destination. None of these carry a carve-out, so serviceberry
+    # (first) ships; the ordered list is future-proofing for new carve-outs.
+    # Board-approved 2026-12-18.
+    "cornus": SubstituteRule(
+        (
+            Substitute("Amelanchier canadensis", "Serviceberry", native=True),
+            Substitute("Cephalanthus occidentalis", "Buttonbush", native=True),
+            Substitute("Lindera benzoin", "Spicebush", native=True),
+            Substitute("Viburnum", "Viburnum", native=True),
+            Substitute("Cercis canadensis", "Redbud", native=True),
+        ),
+        approved=True,
+    ),
+    # Castanea (chestnut) blocked WA/OR/FL -> shagbark hickory. DESIGNED
+    # (GOL-2237) and substitute-safe, but NOT board-approved (Josh 2026-12-18):
+    # keep today's refusal (the GOL-2951 interim safeguard) until sign-off.
+    # Flip approved=True and re-run the suite to turn the swap on.
+    "castanea": SubstituteRule(
+        (Substitute("Carya ovata", "Shagbark Hickory", native=True),),
+        approved=False,
+    ),
+    # Prunus (plum/peach) blocked WA/OR -> jujube. DESIGNED but NOT approved
+    # (jujube is also not NA-native) -> refuse into WA/OR today.
+    "prunus": SubstituteRule(
+        (Substitute("Ziziphus jujuba", "Jujube", native=False),),
+        approved=False,
+    ),
 }
 
 
@@ -96,41 +168,76 @@ class ComponentSwap(NamedTuple):
     substitute_native: bool
 
 
-def _substitute_for(genus: str, species: str | None) -> Substitute | None:
-    """Substitute for a genus, or None if none is defined. Genus granularity
-    matches the carve-out gate (a genus block substitutes at genus resolution)."""
+def _key_taxon(key: str) -> tuple[str, str | None]:
+    """Parse a ``SUBSTITUTES`` key (``"genus"`` or ``"genus species"``)."""
+    parts = key.split()
+    return parts[0], (parts[1] if len(parts) > 1 else None)
+
+
+def _rule_for(genus: str, species: str | None) -> SubstituteRule | None:
+    """Most-specific substitute rule for a taxon, or None if none is defined.
+
+    Mirrors ``plant_compliance._rule_for``: a ``"genus species"`` key wins over
+    the bare ``"genus"`` key, so a species-level swap (``morus alba``) does not
+    leak onto an unrestricted sibling species of the same genus.
+    """
+    if species is not None:
+        rule = SUBSTITUTES.get(f"{genus} {species}")
+        if rule is not None:
+            return rule
     return SUBSTITUTES.get(genus)
 
 
+def _clearing_candidate(rule: SubstituteRule, state_code: str) -> Substitute | None:
+    """First candidate in ``rule`` that itself clears ``state_code``, or None.
+
+    Destination-aware (GOL-2975 AC#3): a candidate can carry its own carve-out,
+    and an unparseable candidate can't be verified against the gate — both are
+    skipped, so we never swap one blocked/unverifiable taxon for another.
+    """
+    for cand in rule.candidates:
+        parsed = plant_compliance.parse_taxon(cand.botanical)
+        if parsed is None:
+            continue
+        if not plant_compliance.is_taxon_blocked(parsed[0], parsed[1], state_code):
+            return cand
+    return None
+
+
 def substitute_for(genus: str) -> Substitute | None:
-    """Public: what we ship in place of a blocked ``genus``, or ``None``.
+    """Public: the approved substitute we ship in place of a blocked ``genus``.
 
     Genus-granularity view of the substitute map for the planner catalog feed
-    (GOL-3379): the feed resolves each plant's genus to the substitute the engine
-    would swap in (Castanea -> Shagbark Hickory, Prunus -> Jujube) so the planner
-    can say "in Florida we send shagbark hickory instead", the same copy the PDP
-    notice renders. A genus with no defined substitute returns ``None``.
+    (GOL-3379): returns the first candidate of the bare-genus rule when (and only
+    when) the board has approved that swap, so the planner copy ("in Florida we
+    send serviceberry instead") never advertises a swap that doesn't actually
+    happen. A genus with no rule, or whose swap is unapproved, returns ``None``.
+    Species-keyed swaps (e.g. ``morus alba``) are not resolvable from a bare
+    genus and return ``None`` here.
     """
-    return _substitute_for(genus, None)
+    rule = SUBSTITUTES.get(genus)
+    if rule is None or not rule.approved:
+        return None
+    return rule.candidates[0] if rule.candidates else None
 
 
 def swaps_for_state(components, state_code: str) -> list[ComponentSwap]:
     """Ordered substitutions needed to ship a bundle into ``state_code``.
 
     ``components`` is an iterable of ``(botanical_name, display_label)`` for the
-    bundle's DEFAULT composition. ``state_code`` is the canonical 2-letter USPS
+    bundle's DECLARED composition. ``state_code`` is the canonical 2-letter USPS
     code (already normalized by ``shipping_zones.canonical_state_code``).
 
     A component is swapped iff ``plant_compliance`` blocks its taxon into that
-    state; unblocked components (and components with an empty/unparseable
-    botanical name — curated bundle contents, left as-is) are untouched.
+    state AND the board has approved a substitute for it; unblocked components
+    (and components with an empty/unparseable botanical name — curated contents,
+    left as-is) are untouched.
 
-    Raises ``UnsatisfiableSubstitution`` (a ``ValueError`` subclass) if a blocked
-    component cannot be shipped compliantly into ``state_code`` — either no
-    substitute is defined for it, or the mapped substitute is itself
-    blocked/unparseable at that destination. Both are cases where no compliant
-    carton can be produced, so we fail loud rather than silently shipping a
-    blocked taxon (the checkout catches it and logs/fails rather than 500s).
+    Raises ``UnsatisfiableSubstitution`` (a ``ValueError`` subclass) when a
+    blocked component cannot be shipped compliantly into ``state_code`` — no
+    substitute defined, the swap not board-approved, or no approved candidate
+    itself clears the destination. The caller (checkout) turns that into a
+    refusal rather than silently shipping a blocked taxon.
     """
     swaps: list[ComponentSwap] = []
     for botanical, label in components:
@@ -140,36 +247,35 @@ def swaps_for_state(components, state_code: str) -> list[ComponentSwap]:
         genus, species = parsed
         if not plant_compliance.is_taxon_blocked(genus, species, state_code):
             continue
-        sub = _substitute_for(genus, species)
-        if sub is None:
+        rule = _rule_for(genus, species)
+        if rule is None:
             raise UnsatisfiableSubstitution(
                 f"Bundle component {botanical!r} is restricted into {state_code} "
-                f"but no substitute is defined (genus {genus!r})."
+                f"but no substitute is defined (taxon {genus!r})."
             )
-        # Destination-aware guard (GOL-2975 AC#3). The substitute map is static,
-        # so a substitute can carry its OWN carve-out that overlaps this
-        # destination (e.g. Carya is blocked AZ/NM). ``validate_substitutes``
-        # pins the current map offline, but the map changes after deploy and the
-        # swap is chosen by offending taxon alone — so re-check the substitute
-        # against the SAME carve-out gate at pick time. Never emit a swap to a
-        # taxon that is itself blocked (or unparseable, hence unverifiable) here:
-        # that would just move the block, not clear it. Fail loud instead.
-        sub_parsed = plant_compliance.parse_taxon(sub.botanical)
-        if sub_parsed is None or plant_compliance.is_taxon_blocked(sub_parsed[0], sub_parsed[1], state_code):
+        if not rule.approved:
             raise UnsatisfiableSubstitution(
-                f"Bundle component {botanical!r} is restricted into {state_code} and its mapped "
-                f"substitute {sub.botanical!r} is itself unavailable there (blocked or unparseable) "
+                f"Bundle component {botanical!r} is restricted into {state_code} and its "
+                f"substitute is not board-approved — keeping today's refusal (GOL-2952)."
+            )
+        cand = _clearing_candidate(rule, state_code)
+        if cand is None:
+            raise UnsatisfiableSubstitution(
+                f"Bundle component {botanical!r} is restricted into {state_code} and no approved "
+                f"substitute clears that destination (all candidates blocked or unparseable) "
                 f"— refusing to ship a blocked substitute."
             )
-        swaps.append(ComponentSwap(botanical, label, sub.botanical, sub.label, sub.native))
+        swaps.append(ComponentSwap(botanical, label, cand.botanical, cand.label, cand.native))
     return swaps
 
 
 def effective_composition(components, state_code: str) -> dict:
     """The component list actually shipped to ``state_code``.
 
-    Restricted components are replaced by their substitute; everything else is
-    passed through. Shape (also what the PDP renders)::
+    Restricted components are replaced by their approved substitute; everything
+    else is passed through. Raises ``UnsatisfiableSubstitution`` if any component
+    is restricted with no approved compliant swap (same as ``swaps_for_state``).
+    Shape (also what the PDP renders)::
 
         {
           "state": "OR",
@@ -227,49 +333,69 @@ def packing_slip_note(swaps, state_label: str) -> str:
 def validate_substitutes() -> list[str]:
     """Return a list of data-integrity problems (empty == healthy).
 
-    A substitute is only valid if it itself clears every state where the taxon
-    it replaces is blocked — otherwise substituting would just move the block,
-    not clear it. Pinned by the test suite; kept as a function (not an import-time
-    assert) so importing the module stays side-effect free like plant_compliance.
+    For every APPROVED rule, at least one candidate must itself clear every state
+    where the keyed taxon is blocked — otherwise substituting would just move the
+    block, not clear it. Every candidate (approved or not) must have a parseable
+    botanical name, so a typo is caught before the swap is ever turned on. Kept as
+    a function (not an import-time assert) so importing the module stays
+    side-effect free like plant_compliance.
     """
     problems: list[str] = []
-    for genus, sub in SUBSTITUTES.items():
-        blocked_states = [
-            s for s in plant_compliance.REGULATED_STATES if plant_compliance.is_taxon_blocked(genus, None, s)
-        ]
-        sub_parsed = plant_compliance.parse_taxon(sub.botanical)
-        if sub_parsed is None:
-            problems.append(f"substitute for {genus!r} has an unparseable botanical name {sub.botanical!r}")
+    for key, rule in SUBSTITUTES.items():
+        for cand in rule.candidates:
+            if plant_compliance.parse_taxon(cand.botanical) is None:
+                problems.append(f"substitute {cand.botanical!r} for {key!r} has an unparseable botanical name")
+        if not rule.approved:
             continue
-        sub_genus, sub_species = sub_parsed
+        genus, species = _key_taxon(key)
+        blocked_states = [
+            s for s in plant_compliance.REGULATED_STATES if plant_compliance.is_taxon_blocked(genus, species, s)
+        ]
         for state in blocked_states:
-            if plant_compliance.is_taxon_blocked(sub_genus, sub_species, state):
+            if _clearing_candidate(rule, state) is None:
                 problems.append(
-                    f"substitute {sub.botanical!r} for {genus!r} is itself blocked into {state} "
-                    f"(a state where {genus!r} is blocked)"
+                    f"approved swap for {key!r} has no candidate that clears {state} "
+                    f"(a state where {key!r} is blocked)"
                 )
     return problems
 
 
 def substitution_feed() -> dict:
-    """Read-only snapshot of the substitute map for the storefront mirror.
+    """Read-only snapshot of the APPROVED substitute map for the storefront mirror.
 
     Shipped inside ``shipping_zones.rate_feed`` (beside ``compliance``) so the
     grove-sites PDP computes the effective bundle composition from the same map
     the checkout substitutes with, and the two can never drift. The frontend
     reuses the ``compliance.carve_outs`` already in the feed to decide WHICH
-    components to swap, and this block for WHAT to swap them to. Shape::
+    components to swap, and this block for WHAT to swap them to — walking the
+    ordered ``candidates`` and taking the first that clears the destination, the
+    same rule ``swaps_for_state`` applies server-side.
+
+    Only board-APPROVED swaps are published: an unapproved swap is a refusal, not
+    a substitution, so it has nothing to render here (the component simply shows
+    as blocked via ``carve_outs``). Shape (schema 2)::
 
         {
-          "schema": 1,
-          "substitutes": {"castanea": {"botanical": "Carya ovata",
-                                       "label": "Shagbark Hickory",
-                                       "native": true}, ...},
+          "schema": 2,
+          "substitutes": {
+            "morus alba": {"candidates": [{"botanical","label","native"}, ...]},
+            "cornus":     {"candidates": [ ... ordered ... ]},
+          },
         }
+
+    Schema bumped to 2 (candidates list + taxon keys): a frontend that only
+    understands schema 1 ignores the block and keeps its baked copy rather than
+    reading a half-understood contract.
     """
     return {
-        "schema": 1,
+        "schema": 2,
         "substitutes": {
-            genus: {"botanical": s.botanical, "label": s.label, "native": s.native} for genus, s in SUBSTITUTES.items()
+            key: {
+                "candidates": [
+                    {"botanical": c.botanical, "label": c.label, "native": c.native} for c in rule.candidates
+                ]
+            }
+            for key, rule in SUBSTITUTES.items()
+            if rule.approved
         },
     }
