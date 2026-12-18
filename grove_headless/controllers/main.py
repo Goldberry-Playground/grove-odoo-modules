@@ -4844,26 +4844,19 @@ def _apply_promo_code(order, code):
     return promotions.apply_code_reward(order, code)
 
 
-def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
-    """Record the per-state component substitution signal for one bundle line.
+def _write_bundle_substitution_note(kit_line, swaps, state_label):
+    """Record a (precomputed) per-state component substitution signal on the order.
 
-    Explodes the phantom BOM, works out which components must be swapped to ship
-    the bundle into ``dest`` (canonical 2-letter state code), and — when any
-    must — records it both as an order chatter note and as a printed
-    ``line_note`` under the kit line, so whoever packs the bundle ships the
-    substituted components rather than the defaults (GOL-2237). No-op when the
-    destination needs no substitution. Raises on a substitute-less data gap; the
-    caller treats the whole signal as best-effort and logs.
+    Shared by the kit-BoM path (``_stamp_bundle_substitution``, GOL-2237) and the
+    declared-component path (``grove_bundle_component_ids``, GOL-2952 item 1).
+    When ``swaps`` is non-empty, posts an order chatter note, a printed
+    ``line_note`` under the kit line, and accumulates onto
+    ``sale.order.grove_substitution_note`` so the signal mirrors to the delivery
+    transfer and prints on the slip the warehouse packs from (the chatter + SO
+    line note stay on the sale order and never reach the picking). No-op when the
+    destination needs no substitution. Takes swaps already computed by the caller
+    so the compliance evaluation happens exactly once.
     """
-    _boms, exploded = kit_bom.explode(variant, kit_line.product_uom_qty or 1)
-    components = [
-        (
-            bom_line.product_id.product_tmpl_id.grove_botanical_name or "",
-            bom_line.product_id.display_name,
-        )
-        for bom_line, _line_data in exploded
-    ]
-    swaps = bundle_substitution.swaps_for_state(components, dest)
     if not swaps:
         return
     note = bundle_substitution.packing_slip_note(swaps, state_label)
@@ -4877,12 +4870,63 @@ def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
             "sequence": (kit_line.sequence or 10) + 1,
         }
     )
-    # Persist onto the order so it mirrors to the delivery transfer and prints on
-    # the delivery slip the warehouse packs from (GOL-2237): the chatter + SO line
-    # note above stay on the sale order and never reach the picking. Accumulate
-    # across bundle lines so an order with two substituting kits carries both.
+    # Accumulate across bundle lines so an order with two substituting kits
+    # carries both.
     prior = order.grove_substitution_note or ""
     order.grove_substitution_note = (prior + "\n\n" + note) if prior else note
+
+
+def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
+    """Record the per-state component substitution signal for one kit-BoM bundle.
+
+    Explodes the phantom BOM, works out which components must be swapped to ship
+    the bundle into ``dest`` (canonical 2-letter state code), and — when any
+    must — records it via ``_write_bundle_substitution_note`` so whoever packs
+    the bundle ships the substituted components rather than the defaults
+    (GOL-2237). No-op when the destination needs no substitution. Raises on a
+    substitute-less data gap; the caller treats the whole signal as best-effort
+    and logs. (Prod has zero ``mrp.bom``, so on prod this path is a no-op and the
+    declared-component path below is what actually fires — GOL-2952 item 1.)
+    """
+    _boms, exploded = kit_bom.explode(variant, kit_line.product_uom_qty or 1)
+    components = [
+        (
+            bom_line.product_id.product_tmpl_id.grove_botanical_name or "",
+            bom_line.product_id.display_name,
+        )
+        for bom_line, _line_data in exploded
+    ]
+    swaps = bundle_substitution.swaps_for_state(components, dest)
+    _write_bundle_substitution_note(kit_line, swaps, state_label)
+
+
+def _declared_bundle_components(template):
+    """``(botanical, label)`` pairs for a declared-composition bundle (GOL-2952 item 1).
+
+    Component truth is each component template's OWN ``grove_botanical_name`` —
+    already clean and single-sourced (GOL-2961) — never the bundle's own
+    botanical string. A component with an empty/unparseable botanical is passed
+    through unchanged (the engine leaves curated/unknown components as-is): only
+    a NAMED restricted taxon can block or trigger a substitution.
+    """
+    return [(comp.grove_botanical_name or "", comp.name) for comp in template.grove_bundle_component_ids]
+
+
+def _bundle_refusal_message(bundle_name, state_label):
+    """Shopper-facing 400 when a declared bundle can't ship compliantly (GOL-2952).
+
+    Said when ``swaps_for_state`` raised ``UnsatisfiableSubstitution``: a declared
+    component is restricted into the destination and has no board-approved
+    substitute that clears it. Same plain-English tone as the standalone
+    carve-out block — the engine's refusal must reach the shopper, never a silent
+    default-ship of a blocked taxon.
+    """
+    name = (bundle_name or "").strip() or "this bundle"
+    return (
+        f"We can't ship {name} to {state_label} — one of its plants is restricted there "
+        "for plant-health compliance and we don't have an approved substitute for it. "
+        "Choose farm pickup, or use “notify me” and we'll reach out if that changes."
+    )
 
 
 def _stamp_exempt_bundle_note(kit_line, state_label):
@@ -5504,6 +5548,7 @@ def _create_draft_order(website, env, payload, discount_out=None):
         # unparseable botanical name can't be cleared into a regulated state and
         # is logged loudly (never guessed, never a silent drop).
         bundle_lines = []  # (line, kit_bom, variant) — stamped after the loop
+        declared_bundle_lines = []  # (line, swaps) — stamped after the loop (GOL-2952)
         exempt_bundle_lines = []  # line — packing note stamped after the loop (GOL-2587)
         for line in order.order_line:
             if line.display_type or not line.product_id:
@@ -5533,6 +5578,38 @@ def _create_draft_order(website, env, payload, discount_out=None):
                     # Defer the line-note create to after the loop — mutating
                     # order.order_line while iterating it would skip entries.
                     exempt_bundle_lines.append(line)
+                continue
+            # (2b-ia) Declared-composition bundle (GOL-2952 item 1). A bundle that
+            # names its components as data is evaluated and substituted from THOSE
+            # components' own botanical names — not from the bundle's own
+            # grove_botanical_name (display-only for a bundle now) and not from a
+            # kit BoM (prod has none). swaps_for_state evaluates the union of the
+            # component taxa against plant_compliance and, for each restricted one,
+            # either plans a board-approved substitute or — when no approved swap
+            # clears the destination — raises UnsatisfiableSubstitution. This is
+            # the load-bearing half of the issue: UNLIKE the GOL-2237 kit path
+            # below (best-effort, which swallows a refusal), a refusal here is a
+            # HARD 400 so the engine's "no compliant carton" decision reaches the
+            # shopper instead of silently shipping a blocked taxon. The refusal
+            # must happen in-loop (before the order is kept); stamping mutates
+            # order.order_line so it is deferred — evaluate here, stamp after.
+            if template.grove_bundle_component_ids:
+                try:
+                    swaps = bundle_substitution.swaps_for_state(_declared_bundle_components(template), dest)
+                except bundle_substitution.UnsatisfiableSubstitution as exc:
+                    _logger.warning(
+                        "GOL-2952 declared-bundle refusal: variant %s (%s) cannot ship compliantly into %s — %s",
+                        variant.id,
+                        variant.display_name,
+                        dest,
+                        exc,
+                    )
+                    order.unlink()
+                    return None, _json_response(
+                        {"error": _bundle_refusal_message(variant.display_name, ship_state)},
+                        status=400,
+                    )
+                declared_bundle_lines.append((line, swaps))
                 continue
             # Same phantom-BoM lookup the storefront's ships_all_green_states
             # flag reads (GOL-2988) — shared so advertise and fulfil can't drift.
@@ -5614,6 +5691,24 @@ def _create_draft_order(website, env, payload, discount_out=None):
                     "GOL-2237 bundle substitution signal failed for variant %s (%s) into %s",
                     variant.id,
                     variant.display_name,
+                    dest,
+                    exc_info=True,
+                )
+
+        # (2c-ii) Declared-composition bundle substitution (GOL-2952 item 1). The
+        # compliance DECISION (ship-with-swap vs. refuse-with-400) already ran
+        # in-loop above; here we only record the approved swaps it computed, so
+        # the packer ships the substituted components. Only the note write is
+        # best-effort — a chatter/line-note hiccup must never break a checkout
+        # whose compliance was already resolved — but no refusal is ever
+        # swallowed here, because an unshippable bundle never reaches this list.
+        for kit_line, swaps in declared_bundle_lines:
+            try:
+                _write_bundle_substitution_note(kit_line, swaps, ship_state)
+            except Exception:  # noqa: BLE001 — packing signal write is best-effort
+                _logger.warning(
+                    "GOL-2952 declared-bundle packing note failed for variant %s into %s",
+                    kit_line.product_id.id,
                     dest,
                     exc_info=True,
                 )

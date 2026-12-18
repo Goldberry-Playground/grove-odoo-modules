@@ -127,6 +127,7 @@ collect_ignore_glob = [
     "grove_headless/tests/test_content_draft_request.py",
     "grove_headless/tests/test_promotions.py",
     "grove_headless/tests/test_checkout_compliance_gate.py",
+    "grove_headless/tests/test_checkout_declared_bundle.py",
     "grove_headless/tests/test_consult_compliance_gate.py",
     "grove_headless/tests/test_consult_line.py",
     "grove_headless/tests/test_consult_models.py",
