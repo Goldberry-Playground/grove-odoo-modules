@@ -115,6 +115,44 @@ class TestCheckoutDeclaredBundle(GroveTaxFixtureMixin, TransactionCase):
         self.assertFalse(self.env["sale.order"].search([("partner_id.email", "=", "ship@example.com")]))
 
     @mute_logger("odoo.addons.grove_headless.controllers.main")
+    def test_mountain_mama_132_to_florida_refuses_with_no_chestnut_swap(self):
+        """Board regression (Josh, 2026-12-18): declaring Mountain Mama's real
+        contents must NOT be able to start a chestnut->hickory swap into a state
+        that blocks chestnut. Template 132 is chestnut + pawpaw + redbud; into FL
+        (which blocks ``Castanea``) the bundle stays REFUSED at 400 with the
+        existing "Not cleared" notice, and the engine offers no substitute — the
+        chestnut->hickory rule is ``approved=False``.
+
+        Pins three things at once so declaring the composition can never silently
+        flip to shipping hickory:
+          * hard 400, no order row (no silent default-ship), and
+          * the refusal names the restricted taxon and that no *approved*
+            substitute exists, and
+          * the notice never offers hickory / Carya as a replacement."""
+        self._declared_bundle(
+            [
+                ("Chinese Chestnut", "Castanea mollissima"),
+                ("Pawpaw", "Asimina triloba"),
+                ("Eastern Redbud", "Cercis canadensis"),
+            ],
+            own_botanical="",
+        )
+        order, error = self._checkout("FL")
+        self.assertIsNone(order, "Mountain Mama must not ship into FL")
+        self.assertEqual(error.status_code, 400)
+        body = error.data.decode().lower()
+        self.assertIn("restricted", body)
+        self.assertIn("approved substitute", body)
+        # The swap engine must not have offered hickory in place of the chestnut.
+        self.assertNotIn("hickory", body)
+        self.assertNotIn("carya", body)
+        # No order row at all — not even one stamped with a substitution note.
+        self.assertFalse(
+            self.env["sale.order"].search([("partner_id.email", "=", "ship@example.com")]),
+            "a refused chestnut bundle must leave no order, swapped or otherwise",
+        )
+
+    @mute_logger("odoo.addons.grove_headless.controllers.main")
     def test_declared_chestnut_blocks_regardless_of_own_botanical_word_order(self):
         """The bundle's own ``grove_botanical_name`` is display-only: even when it
         LEADS with an unrestricted taxon (so the GOL-2951 word-order trick would
