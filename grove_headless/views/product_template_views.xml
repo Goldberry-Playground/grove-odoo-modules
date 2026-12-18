@@ -303,6 +303,14 @@
                                invisible="not grove_compliance_exempt"
                                placeholder="Who cleared it, when, for which components" />
                         <field name="grove_consult_built" />
+                        <field name="grove_bundle_component_ids" widget="many2many_tags"
+                               options="{'no_create': True}"
+                               placeholder="The plants this bundle is made of (compliance reads their botanical names)" />
+                        <div class="text-muted" colspan="2"
+                             invisible="not grove_bundle_component_ids">
+                            This bundle's compliance is evaluated from the components above — its own
+                            <b>Botanical Name</b> is display-only and the exemption is not needed to ship it.
+                        </div>
                         <separator string="Effective Shipping Tier per variant" colspan="2" />
                         <field name="product_variant_ids" nolabel="1" colspan="2" readonly="1">
                             <list string="Variants" create="false" delete="false">
