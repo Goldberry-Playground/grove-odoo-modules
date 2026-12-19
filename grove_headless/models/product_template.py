@@ -683,6 +683,30 @@ class ProductTemplate(models.Model):
         help="Why this product is exempt from the plant-health carve-out gate "
         "(who cleared it, when, for which components). Logged at checkout.",
     )
+    # Declared bundle composition (GOL-2952 item 1). A curated bundle (Mountain
+    # Mama, Heirloom Fruit, …) is a collection of real plants; this m2m names the
+    # component product templates it is made of. When it is set, THOSE components
+    # — each via its own grove_botanical_name, which is already clean and
+    # single-sourced — are the compliance truth at checkout: the bundle is
+    # evaluated and per-state-substituted from them (bundle_substitution), NOT
+    # from the bundle's own grove_botanical_name string (now display-only for a
+    # bundle) and NOT from a kit BoM (prod has zero mrp.bom). A bundle declared
+    # this way ships without needing grove_compliance_exempt — that flag stays a
+    # true admin override, not the mechanism. Component master data is Wesley's
+    # call (GOL-2972); the field can land empty (no behaviour change) and be
+    # populated later. Self-referential (template → template), so component
+    # templates are ordinary products that can also sell standalone.
+    grove_bundle_component_ids = fields.Many2many(
+        "product.template",
+        relation="grove_bundle_component_rel",
+        column1="bundle_tmpl_id",
+        column2="component_tmpl_id",
+        string="Bundle components",
+        help="The plants this bundle is made of. When set, checkout evaluates and "
+        "substitutes the bundle from these components' own botanical names — the "
+        "bundle's own Botanical Name becomes display-only and the compliance "
+        "exemption is no longer needed to ship it.",
+    )
     # Consult-built mix (GOL-3007). The contents of the carton are chosen AFTER
     # the sale, by a human: the customer pays a flat deposit, then Wesley and the
     # customer agree the species list, then the balance is charged and it ships.
