@@ -217,7 +217,7 @@ immediately). That push moved the head of the PARENT PR under a self-triggered
 identity, GitHub parked every `pull_request` workflow on the parent at
 `action_required`, and the head move dismissed the parent's approving review:
 no CI and REVIEW_REQUIRED on the parent, silently (fleet-wide 4th occurrence;
-in this repo see the merges of #877 and #799 by `github-actions[bot]`). The
+in odoocker-goldberrygrove see the merges of odoocker#877 and odoocker#799 by `github-actions[bot]`). The
 step now **approves only**, logs a `::notice::` naming the base branch, and
 exits.
 

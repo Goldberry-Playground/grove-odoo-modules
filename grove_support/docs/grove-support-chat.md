@@ -76,5 +76,5 @@ patch writes the cleared value into the textarea when the DOM disagrees.
 Livechat is not natively company-scoped in Odoo community, so the company is
 resolved defensively in `_grove_support_company`: an explicit company on the
 livechat channel if the deployment adds one, else the human operator's company,
-else the environment company. The partner search is `company_id in [company,
+else the environment company. On prod the channel company is set: `im_livechat.channel` 1 has `grove_support_company_id` = 3 (At The Grove Nursery, read 2026-12-03). The partner search is `company_id in [company,
 False]` regardless, so a shared (company-less) partner still matches.

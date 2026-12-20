@@ -24,6 +24,7 @@ from . import (
     test_consult_models,  # noqa: F401
     test_consult_products,  # noqa: F401
     test_consult_routes,  # noqa: F401
+    test_consult_seed,  # noqa: F401
     test_consult_travel,  # noqa: F401
     test_content_draft_request,  # noqa: F401
     test_detail_serialization,  # noqa: F401
@@ -46,6 +47,8 @@ from . import (
     test_mark_shipped_tracking,  # noqa: F401
     test_migration_relink_xmlids,  # noqa: F401
     test_newsletter_subscribe,  # noqa: F401
+    test_order_attribution,  # noqa: F401  pure UTM/attribution sanitiser (GOL-4077)
+    test_order_attribution_flow,  # noqa: F401  attribution write + read endpoint (GOL-4077)
     test_order_card_refresh,  # noqa: F401
     test_order_digest,  # noqa: F401
     test_order_hold_nudge,  # noqa: F401
@@ -86,6 +89,7 @@ from . import (
     test_seed_season,  # noqa: F401
     test_seed_settlement,  # noqa: F401
     test_settlement_failure_handling,  # noqa: F401
+    test_setup_books_order_rebind,  # noqa: F401
     test_shared_pool_qty,  # noqa: F401
     test_ship_wave_hand_label,  # noqa: F401
     test_shipping_calendar,  # noqa: F401
