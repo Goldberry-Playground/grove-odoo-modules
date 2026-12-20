@@ -65,6 +65,7 @@ collect_ignore_glob = [
     "grove_headless/tests/test_effective_shipping_tier.py",
     "grove_headless/tests/test_detail_serialization.py",
     "grove_headless/tests/test_wv_taxes.py",
+    "grove_headless/tests/test_untaxed_goods_audit.py",
     "grove_headless/tests/test_tenant_routing.py",
     "grove_headless/tests/test_bundle_packing_slip.py",
     "grove_headless/tests/test_kit_boms.py",

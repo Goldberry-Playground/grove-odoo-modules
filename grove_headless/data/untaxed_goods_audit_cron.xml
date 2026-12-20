@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nightly untaxed-goods audit (GOL-4143). Reports every sellable goods
+     (non-service) product.template with an empty taxes_id to the ops Discord
+     channel, so a goods product created between promotes (e.g. via the admin UI,
+     like prod template 87 "Black Walnut") gets a sales tax before it mis-charges
+     an order. Never changes any product. The promote money guard is the hard gate
+     that blocks a bad promote; this is the soft daily nudge that catches drift in
+     between. -->
+<!-- noupdate="1" (GOL-3562): the fixed past nextcall below is a *first-run* seed
+     only. Without noupdate every `-u grove_headless` would rewrite the live
+     ir.cron row's nextcall back to the past and fire off-schedule on the next
+     scheduler tick. With noupdate="1" an upgrade leaves the advanced nextcall
+     untouched; the seed applies only on a fresh install. Matches the sibling
+     *_cron.xml files here (see listing_audit_cron.xml for the full rationale). -->
+<odoo noupdate="1">
+    <record id="ir_cron_audit_untaxed_goods" model="ir.cron">
+        <field name="name">Grove: nightly untaxed-goods audit</field>
+        <field name="model_id" ref="product.model_product_template"/>
+        <field name="state">code</field>
+        <field name="code">model.cron_audit_untaxed_goods()</field>
+        <field name="interval_number">1</field>
+        <field name="interval_type">days</field>
+        <!-- 06:30 America/New_York, just after the listing-content audit. ir.cron
+             stores nextcall in UTC with no timezone field, so this is pinned to
+             EDT (UTC-4) -> 10:30 UTC, the same fixed-UTC approach the sibling
+             crons use. Drifts one hour during EST; acceptable for a data-quality
+             report. -->
+        <field name="nextcall">2026-12-04 10:30:00</field>
+        <!-- NB: ir.cron.doall was removed in Odoo 17+ (fails load on Odoo 19). -->
+        <field name="active" eval="True"/>
+    </record>
+</odoo>
