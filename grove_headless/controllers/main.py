@@ -19,7 +19,17 @@ from odoo.exceptions import AccessError, UserError
 from odoo.http import Response, request
 
 from ..hooks import _get_company_wv_state_tax
-from ..models import bundle_substitution, capture_leads, printify_client, promotions, stripe_gateway
+from ..models import (
+    bundle_substitution,
+    capture_leads,
+    live_quote,
+    live_quote_chain,
+    order_attribution,
+    printify_client,
+    promotions,
+    stripe_gateway,
+)
+from ..models.discord_tag import discord_webhook_url as _discord_webhook_url
 from ..models.discord_tag import tag_discord_message
 from ..models.image_resolution import GROVE_MIN_IMAGE_LONG_EDGE
 from ..models.label_batch import LabelBatchError
@@ -58,7 +68,13 @@ from ..models.seed_season import (
     seed_season,
 )
 from ..models.shipment_email import NOTIFY_STATUSES, shipment_notice_copy
-from ..models.shipping_boxes import can_ship_bareroot, dormancy_window, packing_mode
+from ..models.shipping_boxes import (
+    billable_weight_lb,
+    can_ship_bareroot,
+    dormancy_window,
+    packing_mode,
+    potted_billable_weight_lb,
+)
 from ..models.shipping_calendar import (
     LEAFED_WINDOW,
     MODE_PREORDER,
@@ -77,8 +93,10 @@ from ..models.shipping_zones import (
     SEED_SHIP_EXCLUDED_STATES,
     SEED_SHIP_STATES,
     STATE_ZONE_BANDS,
+    box_rate,
     canonical_state_code,
     compute_order_shipping,
+    pack_for_state,
     rate_feed,
     single_potted_rate,
     single_tree_rate,
@@ -982,6 +1000,26 @@ def _fulfillment_flags(product, phantom_boms=None):
     }
 
 
+def _serialize_bundle_components(product):
+    """Declared bundle components for the PDP's 2b-ia mirror (GOL-4351).
+
+    One ``{name, botanical_name}`` row per ``grove_bundle_component_ids`` record,
+    in the SAME order as ``_declared_bundle_components`` — the checkout gate's
+    source of truth (GOL-2952 item 1) — so the storefront PDP can mirror the
+    refuse/swap decision step ``2b-ia`` makes from these components and never
+    disagree with checkout (GOL-4349). ``botanical_name`` is the component's own
+    ``grove_botanical_name`` (already clean/single-sourced, GOL-2961), empty
+    string when unset. Non-bundle templates serialize ``[]``, which the frontend
+    treats as "behave as today". Reads only prefetched fields, so the list path
+    can warm the whole page once (see ``product_list``) and this stays a cache
+    hit rather than an N+1.
+    """
+    return [
+        {"name": comp.name, "botanical_name": comp.grove_botanical_name or ""}
+        for comp in product.grove_bundle_component_ids
+    ]
+
+
 def _category_slug(category):
     """URL slug the API emits/matches for a public category (GOL-2744).
 
@@ -1450,6 +1488,16 @@ class GroveHeadlessAPI(http.Controller):
         # page's variants in one `_bom_find` and slice it per card below.
         page_phantom_boms = _phantom_kit_boms(products.product_variant_ids)
 
+        # GOL-4351: warm the declared bundle components for the whole page so the
+        # PDP-mirror field (`bundle_components`) is a cache hit per card, not an
+        # N+1. `mapped` over the m2m reads the relation for every card in one
+        # query and returns the union of component templates; warming name +
+        # grove_botanical_name on that union is one query each. Non-bundles
+        # contribute nothing and serialize `[]`.
+        page_bundle_components = products.mapped("grove_bundle_component_ids")
+        page_bundle_components.mapped("name")
+        page_bundle_components.mapped("grove_botanical_name")
+
         # One read for the whole page, not one per card. bin_size makes
         # image_128 come back as its size ("1.2 Kb") from ir.attachment, never
         # the bytes: the card only needs to know whether an image exists. The
@@ -1485,10 +1533,18 @@ class GroveHeadlessAPI(http.Controller):
                 data["department"] = _product_department(product)
                 data["variant_count"] = len(product.product_variant_ids)
                 data["cultivar_count"] = _cultivar_count(product)
+                # Only a bareroot variant can be pre-ordered, so the card needs to know one
+                # exists to say "Pre-order" instead of "Sold out" or "In stock".
+                data["has_bareroot"] = any(
+                    v.grove_effective_shipping_tier == "bareroot" for v in product.product_variant_ids
+                )
                 # GOL-2587: fulfillment/compliance flags so the storefront can
                 # hide the state notice (exempt) and reuse the potted pickup-only
                 # UI (pickup_only). Iris follow-up wires the render.
                 data.update(_fulfillment_flags(product, page_phantom_boms))
+                # GOL-4351: declared bundle components so the PDP can mirror the
+                # checkout 2b-ia refuse/swap gate (GOL-4349). `[]` for non-bundles.
+                data["bundle_components"] = _serialize_bundle_components(product)
                 data["price_min"] = min(product.product_variant_ids.mapped("lst_price"), default=product.list_price)
                 items.append(data)
 
@@ -1565,6 +1621,9 @@ class GroveHeadlessAPI(http.Controller):
         data["facts"] = _serialize_facts(product)
         # GOL-2587 fulfillment/compliance flags (see product_list).
         data.update(_fulfillment_flags(product, phantom_boms))
+        # GOL-4351: declared bundle components so the PDP can mirror the checkout
+        # 2b-ia refuse/swap gate (GOL-4349). `[]` for non-bundles.
+        data["bundle_components"] = _serialize_bundle_components(product)
         # Storefront marketing description now lives in description_ecommerce
         # (GOL-2382); expose it as description_html (raw HTML — grove-sites
         # sanitizes on render). description_sale stays in the payload above until
@@ -2168,6 +2227,67 @@ class GroveHeadlessAPI(http.Controller):
                     "id": order.currency_id.id,
                     "name": order.currency_id.name,
                 },
+            }
+        )
+
+    @http.route(
+        "/grove/api/v1/orders/attribution",
+        type="http",
+        auth="bearer",
+        website=True,
+        methods=["GET"],
+        csrf=False,
+    )
+    def order_attribution_report(self, **kwargs):
+        """Revenue grouped by storefront attribution for the Sunday insights routine (GOL-4077).
+
+        Bearer-auth'd read endpoint (same key class as /orders). Groups this
+        tenant's paid orders over a date range by one attribution dimension —
+        source / medium / campaign / content / term, default ``source`` — and
+        returns order_count + revenue per bucket plus the range totals. Read-only
+        and company-scoped. ``from`` / ``to`` are YYYY-MM-DD on date_order
+        (inclusive); default range is the trailing 7 days for the Sunday routine.
+        """
+        group_key = (kwargs.get("group_by") or "source").strip().lower()
+        field = order_attribution.GROUP_FIELDS.get(group_key)
+        if field is None:
+            return _json_response(
+                {"error": "group_by must be one of: %s" % ", ".join(sorted(order_attribution.GROUP_FIELDS))},
+                status=400,
+            )
+        today = _today_utc()
+        try:
+            date_to = _date.fromisoformat(kwargs["to"]) if kwargs.get("to") else today
+            date_from = _date.fromisoformat(kwargs["from"]) if kwargs.get("from") else date_to - timedelta(days=7)
+        except ValueError:
+            return _json_response({"error": "from/to must be ISO dates (YYYY-MM-DD)"}, status=400)
+        if date_from > date_to:
+            return _json_response({"error": "from must not be after to"}, status=400)
+
+        company = request.website.company_id
+        # date_order is a Datetime; bound it to the inclusive calendar range.
+        domain = [
+            ("company_id", "=", company.id),
+            ("grove_checkout_status", "in", list(order_attribution.REVENUE_STATUSES)),
+            ("date_order", ">=", f"{date_from.isoformat()} 00:00:00"),
+            ("date_order", "<=", f"{date_to.isoformat()} 23:59:59"),
+        ]
+        SaleOrder = request.env["sale.order"].sudo().with_company(company)
+        groups = SaleOrder._read_group(domain=domain, groupby=[field], aggregates=["__count", "amount_total:sum"])
+        rows = [
+            {group_key: value or None, "order_count": count, "revenue": round(revenue or 0.0, 2)}
+            for value, count, revenue in groups
+        ]
+        rows.sort(key=lambda r: r["revenue"], reverse=True)
+        return _json_response(
+            {
+                "from": date_from.isoformat(),
+                "to": date_to.isoformat(),
+                "group_by": group_key,
+                "currency": company.currency_id.name,
+                "order_count": sum(r["order_count"] for r in rows),
+                "revenue": round(sum(r["revenue"] for r in rows), 2),
+                "groups": rows,
             }
         )
 
@@ -3624,6 +3744,60 @@ def _get_or_create_partner_categories(env, names):
     return [by_name[name] for name in unique_names]
 
 
+def _mirror_builtin_utm(order, vals):
+    """Mirror source / medium / campaign onto Odoo's built-in utm.mixin m2o fields.
+
+    No-op on a build that doesn't expose the utm fields on sale.order (guarded by
+    a field-presence check, not a hard dependency). Reuses an existing utm record
+    case-insensitively — so the seeded "Email" medium absorbs our lowercased
+    "email" rather than spawning a duplicate — and only creates one when none
+    matches. Keeps native Odoo UTM pivots in step with the dedicated Char fields;
+    best-effort, so a utm write never fails an order.
+
+    utm.source / utm.medium / utm.campaign carry a UNIQUE(name) constraint, so two
+    concurrent checkouts introducing the same brand-new source would both find
+    nothing, both create, and the loser's INSERT would raise an IntegrityError
+    that poisons the whole checkout transaction (GOL-4208). The create is flushed
+    inside a savepoint so the collision rolls back only the savepoint, not the
+    order; the loser then re-reads the row the winner committed.
+    """
+    for field, utm_model, m2o in order_attribution.UTM_MIRROR:
+        name = vals.get(field)
+        if not name or m2o not in order._fields:
+            continue
+        Model = order.env[utm_model].sudo()
+        record = Model.search([("name", "=ilike", name)], limit=1)
+        if not record:
+            try:
+                with order.env.cr.savepoint():
+                    record = Model.create({"name": name})
+                    order.env.flush_all()
+            except psycopg2.IntegrityError:
+                record = Model.search([("name", "=ilike", name)], limit=1)
+        if record:
+            order[m2o] = record.id
+
+
+def _apply_order_attribution(order, payload):
+    """Stamp validated storefront attribution onto a freshly-created sale.order.
+
+    Shared by POST /orders and POST /checkout/session via _create_draft_order, so
+    both entry points capture attribution identically. Entirely best-effort: a
+    bad payload writes nothing, and any failure is swallowed so attribution can
+    never fail an order (GOL-4077). Returns the dict it wrote, for the caller's
+    tests / logs.
+    """
+    vals = order_attribution.sanitize_attribution(payload)
+    if not vals:
+        return {}
+    try:
+        order.write(vals)
+        _mirror_builtin_utm(order, vals)
+    except Exception:  # noqa: BLE001 — attribution capture is best-effort, never fatal
+        _logger.warning("Order attribution capture failed for order %s", order.id, exc_info=True)
+    return vals
+
+
 def _log_newsletter_attribution(partner, source, attribution):
     """Record newsletter capture source + utm attribution as a chatter note.
 
@@ -4150,7 +4324,12 @@ def _apply_shipping_line(env, order, shipping, company):
     ]
     if not items:
         return None
-    charge = compute_order_shipping(state, items, packing_mode(_date.today(), dormancy_window(env)))
+    mode = packing_mode(_date.today(), dormancy_window(env))
+    # Live-ZIP quotes (GOL-3927, spec §5), default off. With the flag off this
+    # branch never runs and the charge is the code zone table byte-for-byte.
+    if live_quote.live_quotes_enabled(env):
+        return _apply_live_shipping_line(env, order, shipping, state, items, mode, company)
+    charge = compute_order_shipping(state, items, mode)
     if charge is None:
         # A destination outside the 32-state green list legitimately gets no
         # shipping line. But a *green* state that still can't be priced means a
@@ -4198,6 +4377,107 @@ def _add_shipping_line(env, order, charge, state, company):
         ship_line.tax_ids = [(6, 0, wv_state.ids)]
     order.invalidate_recordset(["amount_untaxed", "amount_tax", "amount_total"])
     return charge
+
+
+def _packed_box_weight(pb, mode):
+    """Real packed billable weight (lb) of one ``PackedBox`` — what the live
+    quote is priced at (spec §5: tare + trees × lb/tree)."""
+    if pb.tier == "potted":
+        return potted_billable_weight_lb(pb.box_id, pb.count)
+    return billable_weight_lb(pb.box_id, pb.count, mode)
+
+
+def _zip_area_rate(env, dest_zip, box_id):
+    """The nightly ZIP-area table's ``highest`` for this 3-digit prefix + box, or
+    None. The model is card 2 (GOL-3928, rollout step 2); until it exists this
+    level of the chain is simply absent and the quote falls through to the zone
+    table — the step-1 behaviour."""
+    if not dest_zip or "grove.shipping.zip.rate" not in env:
+        return None
+    prefix = str(dest_zip).strip()[:3]
+    if len(prefix) < 3:
+        return None
+    row = env["grove.shipping.zip.rate"].sudo().search([("prefix", "=", prefix), ("box_id", "=", box_id)], limit=1)
+    return row.highest if row else None
+
+
+def _apply_live_shipping_line(env, order, shipping, state, items, mode, company):
+    """Price checkout shipping through the live -> ZIP-area -> zone fallback chain
+    (GOL-3927, spec §5) and record the level used on the order.
+
+    Each packed box is quoted live at its real packed weight; a miss falls back to
+    the ZIP-area table (card 2), then the code zone table. Carrier-cost only per
+    box; the flat $2.50-per-tree-order handling is added ONCE — but only when at
+    least one box was priced off a carrier-only level (live / ZIP-area), because
+    the code zone table already bakes the handling into each cell. A cart that
+    falls all the way back to the zone table therefore charges exactly the zone
+    total (never under-charges), the same number the flag-off path produces.
+
+    Fail-safe mirrors ``_apply_shipping_line``: an unpriceable cart adds no line.
+    """
+    plan = pack_for_state(state, items, mode)
+    if not plan:
+        if zone_for_state(state) is not None:
+            _logger.warning(
+                "grove_headless: live shipping line dropped for order %s to green-list state %s "
+                "(cart could not be packed/priced) — customer under-billed for shipping",
+                order.name,
+                state,
+            )
+        return None
+
+    dest_zip = (shipping or {}).get("zip")
+    resolved = []
+    for pb in plan:
+        weight_lb = _packed_box_weight(pb, mode)
+        live = live_quote.quote_box(env, dest_zip, pb.box_id, weight_lb) if dest_zip else None
+        resolved.append(
+            live_quote_chain.resolve_box(
+                pb.box_id,
+                weight_lb,
+                live=live,
+                zip_area=_zip_area_rate(env, dest_zip, pb.box_id),
+                zone=box_rate(state, pb.box_id),
+            )
+        )
+    oq = live_quote_chain.quote_boxes(resolved)
+    if oq is None:
+        if zone_for_state(state) is not None:
+            _logger.warning(
+                "grove_headless: live shipping line dropped for order %s to green-list state %s "
+                "(no rate at any chain level for one or more boxes) — customer under-billed",
+                order.name,
+                state,
+            )
+        return None
+
+    any_carrier_only = any(
+        b.source in (live_quote_chain.SOURCE_LIVE, live_quote_chain.SOURCE_ZIP_AREA) for b in oq.boxes
+    )
+    handling = _order_handling_fee(env, order) if any_carrier_only else 0.0
+    charge = round(oq.carrier_total + handling, 2)
+
+    order.sudo().write(
+        {
+            "grove_shipping_source": oq.source,
+            "grove_shipping_fallback_reason": ("; ".join(oq.fallback_reasons)[:120] or False),
+            "grove_shipping_quote_detail": json.dumps(
+                [
+                    {
+                        "box_id": b.box_id,
+                        "weight_lb": b.weight_lb,
+                        "price": b.price,
+                        "source": b.source,
+                        "service": b.service,
+                        "service_title": b.service_title,
+                    }
+                    for b in oq.boxes
+                ]
+            ),
+        }
+    )
+    env["grove.shipping.quote.event"].sudo().log_order(order, dest_zip, oq.boxes)
+    return _add_shipping_line(env, order, charge, state, company)
 
 
 # ── Printify merch checkout (spec 2026-10-13-printify-merch-design.md §5) ──
@@ -4673,26 +4953,19 @@ def _apply_promo_code(order, code):
     return promotions.apply_code_reward(order, code)
 
 
-def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
-    """Record the per-state component substitution signal for one bundle line.
+def _write_bundle_substitution_note(kit_line, swaps, state_label):
+    """Record a (precomputed) per-state component substitution signal on the order.
 
-    Explodes the phantom BOM, works out which components must be swapped to ship
-    the bundle into ``dest`` (canonical 2-letter state code), and — when any
-    must — records it both as an order chatter note and as a printed
-    ``line_note`` under the kit line, so whoever packs the bundle ships the
-    substituted components rather than the defaults (GOL-2237). No-op when the
-    destination needs no substitution. Raises on a substitute-less data gap; the
-    caller treats the whole signal as best-effort and logs.
+    Shared by the kit-BoM path (``_stamp_bundle_substitution``, GOL-2237) and the
+    declared-component path (``grove_bundle_component_ids``, GOL-2952 item 1).
+    When ``swaps`` is non-empty, posts an order chatter note, a printed
+    ``line_note`` under the kit line, and accumulates onto
+    ``sale.order.grove_substitution_note`` so the signal mirrors to the delivery
+    transfer and prints on the slip the warehouse packs from (the chatter + SO
+    line note stay on the sale order and never reach the picking). No-op when the
+    destination needs no substitution. Takes swaps already computed by the caller
+    so the compliance evaluation happens exactly once.
     """
-    _boms, exploded = kit_bom.explode(variant, kit_line.product_uom_qty or 1)
-    components = [
-        (
-            bom_line.product_id.product_tmpl_id.grove_botanical_name or "",
-            bom_line.product_id.display_name,
-        )
-        for bom_line, _line_data in exploded
-    ]
-    swaps = bundle_substitution.swaps_for_state(components, dest)
     if not swaps:
         return
     note = bundle_substitution.packing_slip_note(swaps, state_label)
@@ -4706,12 +4979,63 @@ def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
             "sequence": (kit_line.sequence or 10) + 1,
         }
     )
-    # Persist onto the order so it mirrors to the delivery transfer and prints on
-    # the delivery slip the warehouse packs from (GOL-2237): the chatter + SO line
-    # note above stay on the sale order and never reach the picking. Accumulate
-    # across bundle lines so an order with two substituting kits carries both.
+    # Accumulate across bundle lines so an order with two substituting kits
+    # carries both.
     prior = order.grove_substitution_note or ""
     order.grove_substitution_note = (prior + "\n\n" + note) if prior else note
+
+
+def _stamp_bundle_substitution(kit_line, kit_bom, variant, dest, state_label):
+    """Record the per-state component substitution signal for one kit-BoM bundle.
+
+    Explodes the phantom BOM, works out which components must be swapped to ship
+    the bundle into ``dest`` (canonical 2-letter state code), and — when any
+    must — records it via ``_write_bundle_substitution_note`` so whoever packs
+    the bundle ships the substituted components rather than the defaults
+    (GOL-2237). No-op when the destination needs no substitution. Raises on a
+    substitute-less data gap; the caller treats the whole signal as best-effort
+    and logs. (Prod has zero ``mrp.bom``, so on prod this path is a no-op and the
+    declared-component path below is what actually fires — GOL-2952 item 1.)
+    """
+    _boms, exploded = kit_bom.explode(variant, kit_line.product_uom_qty or 1)
+    components = [
+        (
+            bom_line.product_id.product_tmpl_id.grove_botanical_name or "",
+            bom_line.product_id.display_name,
+        )
+        for bom_line, _line_data in exploded
+    ]
+    swaps = bundle_substitution.swaps_for_state(components, dest)
+    _write_bundle_substitution_note(kit_line, swaps, state_label)
+
+
+def _declared_bundle_components(template):
+    """``(botanical, label)`` pairs for a declared-composition bundle (GOL-2952 item 1).
+
+    Component truth is each component template's OWN ``grove_botanical_name`` —
+    already clean and single-sourced (GOL-2961) — never the bundle's own
+    botanical string. A component with an empty/unparseable botanical is passed
+    through unchanged (the engine leaves curated/unknown components as-is): only
+    a NAMED restricted taxon can block or trigger a substitution.
+    """
+    return [(comp.grove_botanical_name or "", comp.name) for comp in template.grove_bundle_component_ids]
+
+
+def _bundle_refusal_message(bundle_name, state_label):
+    """Shopper-facing 400 when a declared bundle can't ship compliantly (GOL-2952).
+
+    Said when ``swaps_for_state`` raised ``UnsatisfiableSubstitution``: a declared
+    component is restricted into the destination and has no board-approved
+    substitute that clears it. Same plain-English tone as the standalone
+    carve-out block — the engine's refusal must reach the shopper, never a silent
+    default-ship of a blocked taxon.
+    """
+    name = (bundle_name or "").strip() or "this bundle"
+    return (
+        f"We can't ship {name} to {state_label} — one of its plants is restricted there "
+        "for plant-health compliance and we don't have an approved substitute for it. "
+        "Choose farm pickup, or use “notify me” and we'll reach out if that changes."
+    )
 
 
 def _stamp_exempt_bundle_note(kit_line, state_label):
@@ -5333,6 +5657,7 @@ def _create_draft_order(website, env, payload, discount_out=None):
         # unparseable botanical name can't be cleared into a regulated state and
         # is logged loudly (never guessed, never a silent drop).
         bundle_lines = []  # (line, kit_bom, variant) — stamped after the loop
+        declared_bundle_lines = []  # (line, swaps) — stamped after the loop (GOL-2952)
         exempt_bundle_lines = []  # line — packing note stamped after the loop (GOL-2587)
         for line in order.order_line:
             if line.display_type or not line.product_id:
@@ -5362,6 +5687,38 @@ def _create_draft_order(website, env, payload, discount_out=None):
                     # Defer the line-note create to after the loop — mutating
                     # order.order_line while iterating it would skip entries.
                     exempt_bundle_lines.append(line)
+                continue
+            # (2b-ia) Declared-composition bundle (GOL-2952 item 1). A bundle that
+            # names its components as data is evaluated and substituted from THOSE
+            # components' own botanical names — not from the bundle's own
+            # grove_botanical_name (display-only for a bundle now) and not from a
+            # kit BoM (prod has none). swaps_for_state evaluates the union of the
+            # component taxa against plant_compliance and, for each restricted one,
+            # either plans a board-approved substitute or — when no approved swap
+            # clears the destination — raises UnsatisfiableSubstitution. This is
+            # the load-bearing half of the issue: UNLIKE the GOL-2237 kit path
+            # below (best-effort, which swallows a refusal), a refusal here is a
+            # HARD 400 so the engine's "no compliant carton" decision reaches the
+            # shopper instead of silently shipping a blocked taxon. The refusal
+            # must happen in-loop (before the order is kept); stamping mutates
+            # order.order_line so it is deferred — evaluate here, stamp after.
+            if template.grove_bundle_component_ids:
+                try:
+                    swaps = bundle_substitution.swaps_for_state(_declared_bundle_components(template), dest)
+                except bundle_substitution.UnsatisfiableSubstitution as exc:
+                    _logger.warning(
+                        "GOL-2952 declared-bundle refusal: variant %s (%s) cannot ship compliantly into %s — %s",
+                        variant.id,
+                        variant.display_name,
+                        dest,
+                        exc,
+                    )
+                    order.unlink()
+                    return None, _json_response(
+                        {"error": _bundle_refusal_message(variant.display_name, ship_state)},
+                        status=400,
+                    )
+                declared_bundle_lines.append((line, swaps))
                 continue
             # Same phantom-BoM lookup the storefront's ships_all_green_states
             # flag reads (GOL-2988) — shared so advertise and fulfil can't drift.
@@ -5443,6 +5800,24 @@ def _create_draft_order(website, env, payload, discount_out=None):
                     "GOL-2237 bundle substitution signal failed for variant %s (%s) into %s",
                     variant.id,
                     variant.display_name,
+                    dest,
+                    exc_info=True,
+                )
+
+        # (2c-ii) Declared-composition bundle substitution (GOL-2952 item 1). The
+        # compliance DECISION (ship-with-swap vs. refuse-with-400) already ran
+        # in-loop above; here we only record the approved swaps it computed, so
+        # the packer ships the substituted components. Only the note write is
+        # best-effort — a chatter/line-note hiccup must never break a checkout
+        # whose compliance was already resolved — but no refusal is ever
+        # swallowed here, because an unshippable bundle never reaches this list.
+        for kit_line, swaps in declared_bundle_lines:
+            try:
+                _write_bundle_substitution_note(kit_line, swaps, ship_state)
+            except Exception:  # noqa: BLE001 — packing signal write is best-effort
+                _logger.warning(
+                    "GOL-2952 declared-bundle packing note failed for variant %s into %s",
+                    kit_line.product_id.id,
                     dest,
                     exc_info=True,
                 )
@@ -5591,6 +5966,12 @@ def _create_draft_order(website, env, payload, discount_out=None):
         line.product_template_id.grove_consult_built for line in order.order_line if line.product_template_id
     ):
         order.grove_planner_plan = plan
+
+    # Order attribution (GOL-4077): capture where the buyer came from so revenue
+    # by channel / campaign / post reads straight out of Odoo. Best-effort and
+    # last, after every gate that could unlink the order — a malformed payload
+    # writes nothing and never fails the checkout.
+    _apply_order_attribution(order, payload)
 
     return order, None
 
@@ -7391,24 +7772,6 @@ def _notify_customer_apology(env, order, product_names, refunded):
 # notable paid orders; shipping = carrier, Printify and oversell problems. Each
 # falls back to the orders webhook, then ops, so an unset topic webhook leaves
 # the alert where it landed before instead of dropping it.
-DISCORD_CHANNEL_ENV = {
-    "sales": "DISCORD_SALES_WEBHOOK_URL",
-    "shipping": "DISCORD_SHIPPING_WEBHOOK_URL",
-}
-
-
-def _discord_webhook_url(channel=None):
-    """Webhook for ``channel`` (a DISCORD_CHANNEL_ENV key, or None for the
-    orders channel), falling back to DISCORD_ORDERS_WEBHOOK_URL and then
-    DISCORD_OPS_WEBHOOK_URL. "" when none is set."""
-    env_name = DISCORD_CHANNEL_ENV.get(channel)
-    return (
-        (os.environ.get(env_name, "") if env_name else "")
-        or os.environ.get("DISCORD_ORDERS_WEBHOOK_URL", "")
-        or os.environ.get("DISCORD_OPS_WEBHOOK_URL", "")
-    )
-
-
 def _notify_discord(message, channel=None, env=None):
     """Best-effort order-ops ping. Order/pickup summaries go to their own
     channel (DISCORD_ORDERS_WEBHOOK_URL — Josh 2026-09-03), separate from the

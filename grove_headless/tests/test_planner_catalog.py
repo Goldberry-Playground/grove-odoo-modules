@@ -235,12 +235,20 @@ class TestPlannerCatalogSerializer(GroveTaxFixtureMixin, TransactionCase):
         self.assertFalse(_planner_potted_only_dropped(has_bareroot, jun))
 
     def test_substitute_id_resolves_via_genus_map(self):
-        chestnut = self._plant(grove_botanical_name="Castanea mollissima")
-        row = _serialize_planner_plant(chestnut, {"carya": 4242}, has_stock_field=False)
+        # Dogwood's board-approved swap resolves to its first candidate's genus
+        # (serviceberry -> amelanchier) mapped to an in-catalog template.
+        dogwood = self._plant(grove_botanical_name="Cornus florida")
+        row = _serialize_planner_plant(dogwood, {"amelanchier": 4242}, has_stock_field=False)
         self.assertEqual(row["substitute_id"], 4242)
         # A genus with no defined substitute stays null even when the map is non-empty.
         persimmon = self._plant(grove_botanical_name="Diospyros virginiana")
-        self.assertIsNone(_serialize_planner_plant(persimmon, {"carya": 4242}, has_stock_field=False)["substitute_id"])
+        self.assertIsNone(
+            _serialize_planner_plant(persimmon, {"amelanchier": 4242}, has_stock_field=False)["substitute_id"]
+        )
+        # An UNAPPROVED swap (chestnut -> hickory, held per GOL-2952) is never
+        # advertised by the planner: the engine refuses it, so there is no swap.
+        chestnut = self._plant(grove_botanical_name="Castanea mollissima")
+        self.assertIsNone(_serialize_planner_plant(chestnut, {"carya": 4242}, has_stock_field=False)["substitute_id"])
 
 
 @tagged("grove_headless", "post_install", "-at_install")
@@ -301,10 +309,11 @@ class TestPlannerCatalogFeed(GroveTaxFixtureMixin, HttpCase):
             self.assertEqual(band, STATE_ZONE_BANDS[state], state)
 
     def test_substitute_id_points_at_the_in_catalog_substitute(self):
-        chestnut = self._plant(ready=True, name="Chinese Chestnut", grove_botanical_name="Castanea mollissima")
-        hickory = self._plant(ready=True, name="Shagbark Hickory", grove_botanical_name="Carya ovata")
-        row = next(p for p in self._fetch().json()["plants"] if p["id"] == chestnut.id)
-        self.assertEqual(row["substitute_id"], hickory.id)
+        # Dogwood's approved swap resolves to serviceberry (its first candidate).
+        dogwood = self._plant(ready=True, name="Flowering Dogwood", grove_botanical_name="Cornus florida")
+        serviceberry = self._plant(ready=True, name="Serviceberry", grove_botanical_name="Amelanchier canadensis")
+        row = next(p for p in self._fetch().json()["plants"] if p["id"] == dogwood.id)
+        self.assertEqual(row["substitute_id"], serviceberry.id)
 
     def test_bundles_expose_components_consult_flag_and_tree_count(self):
         ff = self.env["product.public.category"].create({"name": FOOD_FOREST_PACKAGES_CATEGORY})

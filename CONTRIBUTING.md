@@ -2,7 +2,7 @@
 
 ## Branch Strategy
 
-- `main` — production branch, deployed via git-sync
+- `main` — integration branch. QA git-sync follows it by default; production is pinned to a commit SHA and moves only at a release-train promote
 - Feature branches — `feature/<module-name>-<description>`
 - Bug fixes — `fix/<module-name>-<description>`
 
@@ -13,7 +13,7 @@
 3. Test locally against the odoocker stack
 4. Open a PR with a description of what changed and why
 5. CI must pass (lint + manifest validation)
-6. Merge to `main` — git-sync auto-deploys to production
+6. Merge to `main`. This does not deploy to production: prod git-sync is pinned to a SHA (odoocker `custom_modules_ref`) and the change ships with the next release train's Leg B promote
 
 ## Module Naming
 

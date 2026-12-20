@@ -237,7 +237,10 @@ class GroveCalendarDiscord(models.AbstractModel):
         if not representative:
             return []
         rec = self._recurrence_dict(recurrence)
-        rule = drec.build_recurrence_rule(rec, representative.start)
+        tz = self._series_tz(recurrence)
+        rule = drec.rule_in_utc(
+            drec.build_recurrence_rule(rec, representative.start), self._utc_day_shift(representative, tz)
+        )
         if rule is None:
             split = drec.split_weekly_rules(rec)
             if split:
@@ -273,7 +276,7 @@ class GroveCalendarDiscord(models.AbstractModel):
         own timezone, the one Odoo's weekday flags are expressed in.
         """
         Slot = self.env["grove.calendar.discord.slot"].sudo()
-        tz = ZoneInfo(recurrence.event_tz) if recurrence.event_tz else _EASTERN
+        tz = self._series_tz(recurrence)
         slots = {s.weekday: s for s in Slot.search([("recurrence_id", "=", recurrence.id)])}
         units = []
         for weekday, rule in split:
@@ -282,11 +285,21 @@ class GroveCalendarDiscord(models.AbstractModel):
                 continue
             slot = slots.get(weekday) or Slot.create({"recurrence_id": recurrence.id, "weekday": weekday})
             marker = f"{_MARKER_PREFIX}{Slot._name}:{slot.id}"
+            rule = drec.rule_in_utc(rule, self._utc_day_shift(representative, tz))
             payload = self._build_payload(representative, rooms, marker, recurrence_rule=rule)
             if payload is None:
                 continue
             units.append({"record": slot, "marker": marker, "payload": payload, "hash": self._payload_hash(payload)})
         return units
+
+    def _series_tz(self, recurrence):
+        return ZoneInfo(recurrence.event_tz) if recurrence.event_tz else _EASTERN
+
+    def _utc_day_shift(self, event, tz):
+        """Days from the event's local start date to its UTC one (all-day events run 9 to 5, so 0)."""
+        if event.allday:
+            return 0
+        return (event.start.date() - self._to_local_naive(event.start, tz).date()).days
 
     def _event_unit(self, event, rooms):
         marker = f"{_MARKER_PREFIX}calendar.event:{event.id}"

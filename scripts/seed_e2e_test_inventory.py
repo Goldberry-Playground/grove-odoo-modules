@@ -264,6 +264,46 @@ FIXTURES: list[dict[str, Any]] = [
         # they were never gated.
         "gate_exempt": True,
     },
+    # ── Rule fixtures ────────────────────────────────────────────────────────
+    # One per storefront rule that no real QA listing carries, so its spec skipped on
+    # every train (12 skips a run at the Train #7 gate, 2026-12-16). All bareroot, because
+    # bareroot is on sale outside the potted season; uncategorised, so never a qualifying
+    # plant; and named "Rule ..." to sort after the three fixtures above, which the other
+    # specs pick by "first match in name order".
+    {
+        "key": "pickup_only",  # prod twin: American Chestnut (93)
+        "sku": "E2E-RULE-PICKUP-ONLY",
+        "name": "AAA QA E2E Rule Pickup Only (automated test fixture)",
+        "format_value": "Bareroot",
+        "shipping_tier": "bareroot",
+        "tree_length": E2E_TREE_LENGTH,
+        "categ_xmlid": None,
+        "fields": {"grove_pickup_only": True},
+    },
+    {
+        "key": "exempt_bundle",  # an unparseable botanical, let through only by the exemption
+        "sku": "E2E-RULE-EXEMPT-BUNDLE",
+        "name": "AAA QA E2E Rule Exempt Bundle (automated test fixture)",
+        "format_value": "Bareroot",
+        "shipping_tier": "bareroot",
+        "tree_length": E2E_TREE_LENGTH,
+        "categ_xmlid": None,
+        "fields": {"grove_compliance_exempt": True, "grove_botanical_name": "Bundle: five native seedlings"},
+    },
+    {
+        "key": "chestnut",  # Castanea: blocked into FL/OR/WA; also needs a pollination partner
+        "sku": "E2E-RULE-CHESTNUT",
+        "name": "AAA QA E2E Rule Chestnut (automated test fixture)",
+        "format_value": "Bareroot",
+        "shipping_tier": "bareroot",
+        "tree_length": E2E_TREE_LENGTH,
+        "categ_xmlid": None,
+        "fields": {
+            "grove_compliance_exempt": False,
+            "grove_botanical_name": "Castanea dentata",
+            "grove_pollination": "Needs a second tree",
+        },
+    },
 ]
 
 
@@ -521,6 +561,7 @@ def seed_fixture(models, uid, ctx, company_id, tax_ids, stock_location_id, forma
         # Must be reconciled alongside categ_id so a qualifying-Plants fixture can
         # publish past the listing-content gate (see the plants spec note).
         want["grove_gate_exempt"] = True
+    want.update(spec.get("fields", {}))
 
     existing = call(
         models,
@@ -596,6 +637,7 @@ def seed_fixture(models, uid, ctx, company_id, tax_ids, stock_location_id, forma
             # Set in the SAME create as is_published so the listing-content gate
             # sees the exemption and lets a botanical-field-less fixture publish.
             vals["grove_gate_exempt"] = True
+        vals.update(spec.get("fields", {}))
         tmpl_id = call(models, uid, "product.template", "create", [vals], ctx)
         print(f"  + created template {sku} -> id={tmpl_id}")
 

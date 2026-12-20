@@ -7,6 +7,7 @@ from odoo.addons.grove_headless.controllers.main import (
     PRODUCT_LIST_FIELDS,
     SEO_TEXT_FIELDS,
     _cultivar_count,
+    _declared_bundle_components,
     _fulfillment_flags,
     _gate_guide_fields,
     _image_unique,
@@ -15,6 +16,7 @@ from odoo.addons.grove_headless.controllers.main import (
     _normalize_seo,
     _ordered_variants,
     _phantom_kit_boms,
+    _serialize_bundle_components,
     _serialize_facts,
     _serialize_images,
     _serialize_product,
@@ -90,6 +92,42 @@ class TestDetailSerialization(GroveTaxFixtureMixin, TransactionCase):
         self.assertIs(flags["pickup_only"], True)
         self.assertIs(flags["compliance_exempt"], True)
         self.assertIs(flags["consult_built"], True)
+
+    def test_bundle_components_serialize_for_pdp_mirror(self):
+        """GOL-4351: a declared bundle serializes `bundle_components` as
+        `{name, botanical_name}` rows in the SAME order as
+        `_declared_bundle_components` (the checkout 2b-ia gate's source of truth),
+        so the PDP can mirror the refuse/swap decision. A non-bundle serializes
+        `[]`; a component with no botanical passes through as `""` (never None),
+        matching the frontend's `ApiBundleComponent` shape (GOL-4349)."""
+        # Non-bundle template -> empty list (frontend behaves as today).
+        self.assertEqual(_serialize_bundle_components(self.tmpl), [])
+
+        chestnut = self.env["product.template"].create(
+            {"name": "American Chestnut", "type": "consu", "grove_botanical_name": "Castanea dentata"}
+        )
+        # Empty botanical must round-trip as "" so the PDP never sees None.
+        redbud = self.env["product.template"].create({"name": "Eastern Redbud", "type": "consu"})
+        bundle = self.env["product.template"].create(
+            {
+                "name": "Mountain Mama",
+                "type": "consu",
+                "grove_botanical_name": "ignored display-only string",
+                "grove_bundle_component_ids": [(6, 0, [chestnut.id, redbud.id])],
+            }
+        )
+        rows = _serialize_bundle_components(bundle)
+        self.assertEqual(
+            rows,
+            [
+                {"name": "American Chestnut", "botanical_name": "Castanea dentata"},
+                {"name": "Eastern Redbud", "botanical_name": ""},
+            ],
+        )
+        # The serialized order mirrors the checkout gate's component order so the
+        # PDP and the 2b-ia gate can never disagree.
+        gate_order = [label for _botanical, label in _declared_bundle_components(bundle)]
+        self.assertEqual([r["name"] for r in rows], gate_order)
 
     def test_ships_all_green_states_tracks_phantom_bom(self):
         """GOL-2988: ships_all_green_states mirrors the checkout gate's phantom-BoM

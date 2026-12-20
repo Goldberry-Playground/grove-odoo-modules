@@ -34,11 +34,16 @@ class TestConsultRoutes(GroveTaxFixtureMixin, HttpCase):
         website = websites._resolve_tenant_slug("goldberry") or websites.search([], limit=1)
         self.company = website.company_id
         self.env["ir.config_parameter"].sudo().set_param(ENABLED_PARAM, "True")
+        # Test-scoped keys: the shipped seed data (consult_modules.xml /
+        # consult_practices.xml) now owns the canonical keys, so fixtures reusing
+        # ``lifecycle`` / ``silvopasture`` would collide on the key unique
+        # constraint at setUp. These fixtures also let the read-route assertions
+        # below pin exact field values independent of the seeded rows (GOL-3977).
         self.module = self.env["grove.consult.module"].create(
-            {"key": "lifecycle", "name": "Lifecycle", "section_title": "Lifecycle"}
+            {"key": "ut_lifecycle", "name": "Lifecycle", "section_title": "Lifecycle"}
         )
         self.practice = self.env["grove.consult.practice"].create(
-            {"key": "silvopasture", "name": "Silvopasture", "row_spacing_m": 12.0, "in_row_spacing_m": 6.0}
+            {"key": "ut_silvopasture", "name": "Silvopasture", "row_spacing_m": 12.0, "in_row_spacing_m": 6.0}
         )
 
     # helpers
@@ -87,10 +92,10 @@ class TestConsultRoutes(GroveTaxFixtureMixin, HttpCase):
     def test_modules_and_practices(self):
         mods = self._get("/modules")
         self.assertEqual(mods.status_code, 200, mods.text)
-        self.assertIn("lifecycle", [m["key"] for m in mods.json()["modules"]])
+        self.assertIn("ut_lifecycle", [m["key"] for m in mods.json()["modules"]])
         pracs = self._get("/practices")
         self.assertEqual(pracs.status_code, 200, pracs.text)
-        silvo = next(p for p in pracs.json()["practices"] if p["key"] == "silvopasture")
+        silvo = next(p for p in pracs.json()["practices"] if p["key"] == "ut_silvopasture")
         self.assertEqual(silvo["row_spacing_m"], 12.0)
 
     def test_pipeline_lists_only_consult_leads(self):

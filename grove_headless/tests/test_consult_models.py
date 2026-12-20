@@ -25,7 +25,10 @@ class TestConsultModels(TransactionCase):
     def setUp(self):
         super().setUp()
         self.lead = self.env["crm.lead"].create({"name": "Consult Lead", "grove_consult_stage": "design"})
-        self.module = self.env["grove.consult.module"].create({"key": "lifecycle", "name": "Lifecycle"})
+        # Use a test-scoped key: the shipped seed data (consult_modules.xml) now
+        # owns the canonical keys (``lifecycle`` et al.), so a fixture reusing one
+        # would collide on ``grove_consult_module_key_uniq`` at setUp (GOL-3977).
+        self.module = self.env["grove.consult.module"].create({"key": "ut_lifecycle", "name": "Lifecycle"})
         self.plan = self.env["grove.consult.plan"].create({"lead_id": self.lead.id})
 
     def _section(self, **vals):
@@ -139,6 +142,7 @@ class TestConsultModels(TransactionCase):
         self.assertEqual(sections.module_id, self.module)
 
     def test_module_and_practice_keys_are_unique(self):
+        # ``ut_lifecycle`` already exists from setUp, so a second create collides.
         with self.assertRaises(Exception), mute_logger("odoo.sql_db"):
-            self.env["grove.consult.module"].create({"key": "lifecycle", "name": "Dup"})
+            self.env["grove.consult.module"].create({"key": "ut_lifecycle", "name": "Dup"})
             self.env.flush_all()

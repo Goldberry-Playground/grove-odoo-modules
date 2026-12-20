@@ -152,7 +152,7 @@ jobs:
         # livechat setup). They were never in this path, so they have been
         # passing-by-not-running since they were added — a seed-script
         # regression could ship green (GOL-2463).
-        run: python3 -m pytest grove_headless/tests/ scripts/rate_check/tests/ scripts/tests/ grove_schedule_f/tests/ grove_calendar/tests/ -v
+        run: python3 -m pytest grove_headless/tests/ scripts/rate_check/tests/ scripts/tests/ grove_schedule_f/tests/ grove_calendar/tests/ grove_ops/tests/ -v
 
   validate-tenant-config:
     name: Validate Tenant Slug Map
@@ -284,10 +284,18 @@ jobs:
         with:
           path: grove-odoo-modules
 
-      - name: Clone OCA addons for grove_schedule_f
+      - name: Clone OCA addons for grove_schedule_f and grove_ops
         run: |
+          # grove_schedule_f (farm books): account-*, reporting-engine, server-ux,
+          # mis-builder. grove_ops (farm ops) adds project/web/timesheet/
+          # account-budgeting — the repos its OCA deps live in per odoocker
+          # odoo/third-party-addons.txt (hr_timesheet_sheet, project_milestone_status,
+          # project_timeline [needs web_timeline], project_task_code,
+          # project_task_pull_request, project_hr_expense_analytic, account_budget_oca;
+          # hr_timesheet_sheet also needs web_widget_x2many_2d_matrix from OCA/web).
           for repo in account-reconcile bank-statement-import account-financial-tools \
-                      account-financial-reporting reporting-engine server-ux mis-builder; do
+                      account-financial-reporting reporting-engine server-ux mis-builder \
+                      project web timesheet account-budgeting; do
             git clone --depth 1 --branch 19.0 "https://github.com/OCA/${repo}.git" "oca/${repo}"
           done
 
@@ -312,12 +320,12 @@ jobs:
             -e USER=odoo \
             -e PASSWORD=odoo \
             odoo:19 \
-            -- --addons-path=/mnt/extra-addons,/mnt/oca/account-reconcile,/mnt/oca/bank-statement-import,/mnt/oca/account-financial-tools,/mnt/oca/account-financial-reporting,/mnt/oca/reporting-engine,/mnt/oca/server-ux,/mnt/oca/mis-builder,/usr/lib/python3/dist-packages/odoo/addons \
+            -- --addons-path=/mnt/extra-addons,/mnt/oca/account-reconcile,/mnt/oca/bank-statement-import,/mnt/oca/account-financial-tools,/mnt/oca/account-financial-reporting,/mnt/oca/reporting-engine,/mnt/oca/server-ux,/mnt/oca/mis-builder,/mnt/oca/project,/mnt/oca/web,/mnt/oca/timesheet,/mnt/oca/account-budgeting,/usr/lib/python3/dist-packages/odoo/addons \
                --database=odoo \
                --without-demo=all \
-               --init=grove_headless,grove_support,grove_schedule_f,grove_calendar \
+               --init=grove_headless,grove_support,grove_schedule_f,grove_calendar,grove_ops \
                --test-enable \
-               --test-tags='/grove_headless,/grove_support,/grove_schedule_f,/grove_calendar' \
+               --test-tags='/grove_headless,/grove_support,/grove_schedule_f,/grove_calendar,/grove_ops' \
                --stop-after-init \
                --log-level=info
           # GOL-3876: block until the container actually exits, instead of a
@@ -419,6 +427,15 @@ jobs:
           # must never again hide a module whose suite silently never ran.
           if ! grep -qE "odoo\.addons\.grove_calendar\.tests\." <<< "$logs"; then
             echo "::error::No grove_calendar test class was executed — the suite is not being run."
+            echo "::group::Odoo logs"
+            printf '%s\n' "$logs"
+            echo "::endgroup::"
+            exit 1
+          fi
+          # GOL-4207: same positive assertion for grove_ops — a green check
+          # must never again hide a module whose suite silently never ran.
+          if ! grep -qE "odoo\.addons\.grove_ops\.tests\." <<< "$logs"; then
+            echo "::error::No grove_ops test class was executed — the suite is not being run."
             echo "::group::Odoo logs"
             printf '%s\n' "$logs"
             echo "::endgroup::"
