@@ -999,6 +999,26 @@ def _fulfillment_flags(product, phantom_boms=None):
     }
 
 
+def _serialize_bundle_components(product):
+    """Declared bundle components for the PDP's 2b-ia mirror (GOL-4351).
+
+    One ``{name, botanical_name}`` row per ``grove_bundle_component_ids`` record,
+    in the SAME order as ``_declared_bundle_components`` — the checkout gate's
+    source of truth (GOL-2952 item 1) — so the storefront PDP can mirror the
+    refuse/swap decision step ``2b-ia`` makes from these components and never
+    disagree with checkout (GOL-4349). ``botanical_name`` is the component's own
+    ``grove_botanical_name`` (already clean/single-sourced, GOL-2961), empty
+    string when unset. Non-bundle templates serialize ``[]``, which the frontend
+    treats as "behave as today". Reads only prefetched fields, so the list path
+    can warm the whole page once (see ``product_list``) and this stays a cache
+    hit rather than an N+1.
+    """
+    return [
+        {"name": comp.name, "botanical_name": comp.grove_botanical_name or ""}
+        for comp in product.grove_bundle_component_ids
+    ]
+
+
 def _category_slug(category):
     """URL slug the API emits/matches for a public category (GOL-2744).
 
@@ -1467,6 +1487,16 @@ class GroveHeadlessAPI(http.Controller):
         # page's variants in one `_bom_find` and slice it per card below.
         page_phantom_boms = _phantom_kit_boms(products.product_variant_ids)
 
+        # GOL-4351: warm the declared bundle components for the whole page so the
+        # PDP-mirror field (`bundle_components`) is a cache hit per card, not an
+        # N+1. `mapped` over the m2m reads the relation for every card in one
+        # query and returns the union of component templates; warming name +
+        # grove_botanical_name on that union is one query each. Non-bundles
+        # contribute nothing and serialize `[]`.
+        page_bundle_components = products.mapped("grove_bundle_component_ids")
+        page_bundle_components.mapped("name")
+        page_bundle_components.mapped("grove_botanical_name")
+
         # One read for the whole page, not one per card. bin_size makes
         # image_128 come back as its size ("1.2 Kb") from ir.attachment, never
         # the bytes: the card only needs to know whether an image exists. The
@@ -1511,6 +1541,9 @@ class GroveHeadlessAPI(http.Controller):
                 # hide the state notice (exempt) and reuse the potted pickup-only
                 # UI (pickup_only). Iris follow-up wires the render.
                 data.update(_fulfillment_flags(product, page_phantom_boms))
+                # GOL-4351: declared bundle components so the PDP can mirror the
+                # checkout 2b-ia refuse/swap gate (GOL-4349). `[]` for non-bundles.
+                data["bundle_components"] = _serialize_bundle_components(product)
                 data["price_min"] = min(product.product_variant_ids.mapped("lst_price"), default=product.list_price)
                 items.append(data)
 
@@ -1587,6 +1620,9 @@ class GroveHeadlessAPI(http.Controller):
         data["facts"] = _serialize_facts(product)
         # GOL-2587 fulfillment/compliance flags (see product_list).
         data.update(_fulfillment_flags(product, phantom_boms))
+        # GOL-4351: declared bundle components so the PDP can mirror the checkout
+        # 2b-ia refuse/swap gate (GOL-4349). `[]` for non-bundles.
+        data["bundle_components"] = _serialize_bundle_components(product)
         # Storefront marketing description now lives in description_ecommerce
         # (GOL-2382); expose it as description_html (raw HTML — grove-sites
         # sanitizes on render). description_sale stays in the payload above until

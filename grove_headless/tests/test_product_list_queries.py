@@ -118,6 +118,64 @@ class TestProductListQueries(GroveTaxFixtureMixin, HttpCase):
             f"few-variant page cost {few} queries, many-variant page cost {many}",
         )
 
+    def _bundle_template(self, name, component_count):
+        """A declared-composition bundle card (GOL-2952 item 1) with N components."""
+        components = self.env["product.template"].create(
+            [
+                {
+                    "name": f"{name} comp {i:02d}",
+                    "type": "consu",
+                    "grove_botanical_name": f"Genus species{i}",
+                }
+                for i in range(component_count)
+            ]
+        )
+        return self.env["product.template"].create(
+            {
+                "name": name,
+                "type": "consu",
+                "website_published": True,
+                "sale_ok": True,
+                "list_price": 60.0,
+                "company_id": self.company.id,
+                "image_1920": self.image,
+                "grove_bundle_component_ids": [(6, 0, components.ids)],
+            }
+        )
+
+    def test_bundle_components_batch_read_no_n_plus_one(self):
+        # GOL-4351: `bundle_components` must be batch-read for the whole page. A
+        # per-card m2m read (or a per-component name/botanical read) would make
+        # the query count grow with the number of bundle cards. Two bundle cards
+        # vs four must cost the same request queries, and the field must be
+        # populated with the declared components.
+        self._bundle_template("Bundle Mama", 2)
+        self._bundle_template("Bundle Fruit", 2)
+        few, _ = self._queries()
+        self._bundle_template("Bundle Native", 2)
+        self._bundle_template("Bundle Shade", 2)
+        many, body = self._queries()
+        cards = [p for p in body["results"] if p["name"].startswith("Bundle ")]
+        self.assertEqual(len(cards), 4)
+        self.assertTrue(
+            all(len(c["bundle_components"]) == 2 for c in cards),
+            "each bundle card serializes its two declared components",
+        )
+        sample = next(c for c in cards if c["name"] == "Bundle Native")
+        self.assertEqual(
+            sorted(r["botanical_name"] for r in sample["bundle_components"]),
+            ["Genus species0", "Genus species1"],
+        )
+        # Equal (± ORM noise), not growing per bundle card: an N+1 would add at
+        # least one query per extra bundle.
+        self.assertLessEqual(many, few + 2, f"2 bundle cards cost {few} queries but 4 cost {many}")
+
+    def test_non_bundle_card_serializes_empty_components(self):
+        # A plain product reports `[]` so the frontend behaves as it does today.
+        plain = self._add_products(1, 0)
+        cards = {p["id"]: p for p in self._get()["results"]}
+        self.assertEqual(cards[plain.id]["bundle_components"], [])
+
     def test_image_fields_keep_their_shape(self):
         with_image = self._add_products(1, 0)
         without_image = self.env["product.template"].create(
