@@ -106,6 +106,18 @@ COMPANY_ACCOUNT_POINTER_FIELDS = (
     "transfer_account_id",
 )
 
+# GOL-4368: a payment-method line's outstanding account (Outstanding Receipts/Payments)
+# is a reconcilable CURRENT ASSET. It is NOT a journal's default or suspense account.
+# A bank journal's default account (e.g. the nursery SQR journal's "Square clearing")
+# can inherit the exact code a farm outstanding account used to hold, so the target is
+# resolved by account KIND + name, never by code. See repoint_payment_method_accounts
+# and nursery_payment_routing_problems.
+OUTSTANDING_ACCOUNT_TYPE = "asset_current"
+OUTSTANDING_NAME_BY_DIRECTION = {
+    "inbound": "Outstanding Receipt",  # payments received -> Outstanding Receipts
+    "outbound": "Outstanding Payment",  # payments sent     -> Outstanding Payments
+}
+
 _JOURNAL_SPECS = {
     "farm": [
         {
@@ -652,6 +664,110 @@ def repoint_providers(models, uid, args, nursery_id, nursery_journals):
         )
 
 
+def is_outstanding_account(acct: dict, journal_default_ids) -> bool:
+    """True when ``acct`` can serve as a payment-method line's outstanding account.
+
+    An Outstanding Receipts/Payments account is a reconcilable current asset whose name
+    carries "Outstanding". A journal's own default or suspense account (e.g. the SQR bank
+    journal's "Square clearing") is not one, and must be rejected even when it shares a
+    code — that is the GOL-4368 defect, where a code-only lookup picked "Square clearing"
+    because Odoo had just handed it code 101403.
+
+    The name check keeps this predicate in lockstep with ``resolve_outstanding_account``
+    (which matches by name): without it the SKIP branch and the routing self-check would
+    bless a line sitting on *any* other reconcilable current asset (a prepaid, a deposit)
+    that ``resolve`` would never have chosen as the target. ``name`` is a plain stored
+    field, so it reads reliably under ``_farm_first_ctx`` even for a company-3-only
+    account, unlike ``code`` (which is computed at the root company and can read empty).
+    """
+    return (
+        acct.get("account_type") == OUTSTANDING_ACCOUNT_TYPE
+        and bool(acct.get("reconcile"))
+        and "outstanding" in (acct.get("name") or "").lower()
+        and acct.get("id") not in (journal_default_ids or set())
+    )
+
+
+def journal_default_account_ids(models, uid, company_id) -> set:
+    """Account ids that back a journal on ``company_id`` as its default or suspense account.
+
+    These are never valid outstanding targets for a payment-method line (GOL-4368): a bank
+    journal's ``default_account_id`` ("Square clearing") or ``suspense_account_id`` can
+    collide by code with a farm outstanding account.
+    """
+    journals = call(
+        models,
+        uid,
+        "account.journal",
+        "search_read",
+        [[("company_id", "=", company_id)]],
+        {"fields": ["default_account_id", "suspense_account_id"], "context": ctx(company_id)},
+    )
+    ids = set()
+    for j in journals or []:
+        for field in ("default_account_id", "suspense_account_id"):
+            aid = _m2o_id(j.get(field))
+            if aid:
+                ids.add(aid)
+    return ids
+
+
+def payment_line_direction(models, uid, line) -> str:
+    """ "inbound" (receipts) or "outbound" (payments) for a payment-method line.
+
+    Reads the line's payment method's ``payment_type``; defaults to inbound (receipts),
+    which is what the nursery Stripe line is.
+    """
+    mid = _m2o_id(line.get("payment_method_id"))
+    if not mid:
+        return "inbound"
+    rows = call(models, uid, "account.payment.method", "read", [[mid], ["payment_type"]])
+    payment_type = (rows[0].get("payment_type") if rows else None) or "inbound"
+    return "outbound" if payment_type == "outbound" else "inbound"
+
+
+def resolve_outstanding_account(models, uid, company_id, direction, journal_default_ids, dry_run):
+    """The company's unique Outstanding Receipts/Payments account, matched by kind + name.
+
+    GOL-4368: resolve the target by ``account_type`` (current asset) + ``reconcile`` + name,
+    excluding any journal default/suspense account. NEVER falls back to a code another
+    journal may have taken. Returns the account id, or None after a loud failure
+    (``fail`` on a real run, a NOTE in dry-run) when the match is not unique.
+    """
+    name_frag = OUTSTANDING_NAME_BY_DIRECTION[direction]
+    accts = call(
+        models,
+        uid,
+        "account.account",
+        "search_read",
+        [
+            [
+                ("company_ids", "in", [company_id]),
+                ("account_type", "=", OUTSTANDING_ACCOUNT_TYPE),
+                ("reconcile", "=", True),
+                ("name", "ilike", name_frag),
+            ]
+        ],
+        {"fields": ["id", "name", "code"], "context": ctx(company_id)},
+    )
+    candidates = [a for a in (accts or []) if a["id"] not in (journal_default_ids or set())]
+    if len(candidates) == 1:
+        return candidates[0]["id"]
+    detail = (
+        f"no company-{company_id} {name_frag!r} account (current asset, reconcile) found"
+        if not candidates
+        else (
+            f"{len(candidates)} company-{company_id} {name_frag!r} accounts match "
+            f"(ids {[a['id'] for a in candidates]}); cannot resolve a unique outstanding target"
+        )
+    )
+    if dry_run:
+        print(f"  NOTE dry-run: {detail}; a real run would fail here (GOL-4368)")
+        return None
+    fail(f"{detail}; refusing to repoint payment-method lines by code (GOL-4368)")
+    return None
+
+
 def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journals):
     """Repoint nursery payment-method-line outstanding accounts off the farm's chart.
 
@@ -663,13 +779,16 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
     ``payment_account_id`` on a farm (company-1) account, so a company-3 payment through
     that line Dr's a company-1 account -> ``_check_company`` -> the payment fails to post.
 
-    For every payment-method line on a nursery journal whose ``payment_account_id`` is a
-    non-company-3 account, rebind it to the company-3 account of the same code. If no
-    company-3 twin exists, clear the override (``False``) so Odoo falls back to the
-    journal/company default. Idempotent: a line already on a company-3 account, or with
-    no override set, is left alone. The farm account is read under a FARM-FIRST context
-    for the same reason as ``ensure_company_account_pointers`` (GOL-4219): otherwise
-    Odoo 19's account.account rule AccessErrors the farm account and ``code`` reads empty.
+    GOL-4368: the target is resolved by account KIND (a reconcilable current-asset
+    Outstanding Receipts/Payments account, matched by name+type, direction-aware), NEVER
+    by code. A code-only lookup once matched the farm outstanding account's old code to
+    the nursery SQR journal's "Square clearing" default account (code 101403), pointing a
+    Stripe line at a bank clearing account that silently passed the company-only checks.
+    A line already on a VALID company-3 outstanding account is left alone, which keeps a
+    re-run on today's prod (line 9 on the hand-made account 107) a no-op. The current
+    account is read under a FARM-FIRST context for the same reason as
+    ``ensure_company_account_pointers`` (GOL-4219): otherwise Odoo 19's account.account
+    rule AccessErrors a farm account the nursery can no longer reach.
     """
     journal_ids = [jid for jid in nursery_journals.values() if isinstance(jid, int)]
     if not journal_ids:
@@ -681,18 +800,19 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
         "account.payment.method.line",
         "search_read",
         [[("journal_id", "in", journal_ids)]],
-        {"fields": ["name", "payment_account_id"], "context": ctx(company_id, active_test=False)},
+        {"fields": ["name", "payment_account_id", "payment_method_id"], "context": ctx(company_id, active_test=False)},
     )
     acct_ids = [_m2o_id(line.get("payment_account_id")) for line in lines if line.get("payment_account_id")]
     if not acct_ids:
         print("  NOTE no payment-method-line outstanding accounts set on the nursery journals; nothing to repoint")
         return
+    default_ids = journal_default_account_ids(models, uid, company_id)
     accts = call(
         models,
         uid,
         "account.account",
         "read",
-        [acct_ids, ["code", "company_ids"]],
+        [acct_ids, ["name", "code", "company_ids", "account_type", "reconcile"]],
         {"context": _farm_first_ctx(models, uid, company_id)},
     )
     by_id = {a["id"]: a for a in accts or []}
@@ -702,34 +822,42 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
             continue
         acct = by_id.get(aid, {})
         name = line.get("name")
-        if company_id in (acct.get("company_ids") or []):
-            print(f"  SKIP payment line {line['id']} ({name!r}) - already a company-{company_id} account (id={aid})")
+        on_company = company_id in (acct.get("company_ids") or [])
+        if on_company and is_outstanding_account(acct, default_ids):
+            print(
+                f"  SKIP payment line {line['id']} ({name!r}) - already a "
+                f"company-{company_id} outstanding account (id={aid})"
+            )
             continue
-        code = acct.get("code")
-        twin = account_by_code(models, uid, company_id, code) if code else None
-        if twin:
-            print(
-                f"  REPOINT payment line {line['id']} ({name!r}) -> company-{company_id} account {twin} (code {code})"
+        direction = payment_line_direction(models, uid, line)
+        target = resolve_outstanding_account(models, uid, company_id, direction, default_ids, args.dry_run)
+        if not target:
+            # resolve_outstanding_account already failed (real run) or noted (dry-run).
+            continue
+        why = (
+            f"on a non-company-{company_id} account"
+            if not on_company
+            else (
+                f"on a company-{company_id} account that is not an outstanding account "
+                f"(type={acct.get('account_type')!r}, reconcile={acct.get('reconcile')})"
             )
-            new_val = twin
-        else:
-            print(
-                f"  CLEAR payment line {line['id']} ({name!r}) payment_account_id "
-                f"(code {code!r}; no company-{company_id} twin, falling back to journal default)"
-            )
-            new_val = False
+        )
+        print(
+            f"  REPOINT payment line {line['id']} ({name!r}) {why} -> "
+            f"company-{company_id} {direction} outstanding account {target}"
+        )
         write_or_plan(
             models,
             uid,
             args.dry_run,
             "account.payment.method.line",
             "write",
-            [[line["id"]], {"payment_account_id": new_val}],
+            [[line["id"]], {"payment_account_id": target}],
             # Scope the write to the nursery: both the line (on a company-3 journal) and
-            # the value (a company-3 account, or False) are company-3, but the operator's
-            # default session (ODOO_USER defaults to josh@, whose env.company is the farm)
-            # runs under allowed_company_ids=[farm]. Writing a company-3 payment-method
-            # line under a farm-only session trips the account multi-company rule ->
+            # the value (a company-3 account) are company-3, but the operator's default
+            # session (ODOO_USER defaults to josh@, whose env.company is the farm) runs
+            # under allowed_company_ids=[farm]. Writing a company-3 payment-method line
+            # under a farm-only session trips the account multi-company rule ->
             # AccessError, the same class gom#470 fixed on the keep-both rebind. The read
             # above is already farm-first; the write only needs the nursery.
             {"context": ctx(company_id)},
@@ -747,6 +875,12 @@ def nursery_payment_routing_problems(models, uid, company_id, nursery_journals) 
     nursery Stripe provider must sit on a nursery journal, and every payment-method line
     on a nursery journal must debit a company-3 outstanding account (or none at all, in
     which case Odoo falls back to the journal/company default, which is company-3).
+
+    GOL-4368: a company check alone is not enough. A Stripe line once passed this check
+    while debiting the nursery SQR journal's "Square clearing" account, because that
+    account is on company 3. Every payment-method line's outstanding account must also be
+    of the right KIND: a reconcilable current-asset outstanding account, and NOT a
+    journal's default/suspense account.
     """
     nursery_journal_ids = {jid for jid in nursery_journals.values() if isinstance(jid, int)}
     if not nursery_journal_ids:
@@ -777,22 +911,33 @@ def nursery_payment_routing_problems(models, uid, company_id, nursery_journals) 
     )
     acct_ids = [_m2o_id(line.get("payment_account_id")) for line in lines if line.get("payment_account_id")]
     by_id = {}
+    default_ids = journal_default_account_ids(models, uid, company_id)
     if acct_ids:
         accts = call(
             models,
             uid,
             "account.account",
             "read",
-            [acct_ids, ["code", "company_ids"]],
+            [acct_ids, ["name", "code", "company_ids", "account_type", "reconcile"]],
             {"context": _farm_first_ctx(models, uid, company_id)},
         )
         by_id = {a["id"]: a for a in accts or []}
     for line in lines:
         aid = _m2o_id(line.get("payment_account_id"))
-        if aid and company_id not in (by_id.get(aid, {}).get("company_ids") or []):
+        if not aid:
+            continue
+        acct = by_id.get(aid, {})
+        if company_id not in (acct.get("company_ids") or []):
             problems.append(
                 f"payment-method line {line['id']} ({line.get('name')!r}) outstanding account "
-                f"id={aid} (code {by_id.get(aid, {}).get('code')!r}) is not a company-{company_id} account"
+                f"id={aid} (code {acct.get('code')!r}) is not a company-{company_id} account"
+            )
+        elif not is_outstanding_account(acct, default_ids):
+            problems.append(
+                f"payment-method line {line['id']} ({line.get('name')!r}) outstanding account "
+                f"id={aid} (code {acct.get('code')!r}) is not an outstanding-receipts-type account "
+                f"(account_type={acct.get('account_type')!r}, reconcile={acct.get('reconcile')}, "
+                f"journal default/suspense={aid in default_ids})"
             )
     return problems
 

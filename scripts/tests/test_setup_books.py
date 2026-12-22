@@ -179,7 +179,7 @@ class TestProviderRepoint(unittest.TestCase):
 class TestVerifyNurseryPaymentRouting(unittest.TestCase):
     JOURNALS = {"STRP": 77, "SQR": 78}
 
-    def _run(self, providers, lines, accts):
+    def _run(self, providers, lines, accts, journals=None):
         """Drive nursery_payment_routing_problems with a faked mod.call."""
 
         def fake_call(models, uid, model, method, args, kwargs=None):
@@ -187,6 +187,8 @@ class TestVerifyNurseryPaymentRouting(unittest.TestCase):
                 return providers
             if model == "account.payment.method.line":
                 return lines
+            if model == "account.journal" and method == "search_read":
+                return journals or []
             if model == "account.account":
                 wanted = set(args[0])
                 return [a for a in accts if a["id"] in wanted]
@@ -201,11 +203,22 @@ class TestVerifyNurseryPaymentRouting(unittest.TestCase):
         finally:
             mod.call = orig
 
+    @staticmethod
+    def _outstanding(acct_id, code, company_ids, name="Outstanding Receipts"):
+        return {
+            "id": acct_id,
+            "name": name,
+            "code": code,
+            "company_ids": company_ids,
+            "account_type": "asset_current",
+            "reconcile": True,
+        }
+
     def test_clean_routing_has_no_problems(self):
         problems = self._run(
             providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "test", "journal_id": [77, "STRP"]}],
-            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [200, "Outstanding"]}],
-            accts=[{"id": 200, "code": "1014", "company_ids": [3]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [200, "Outstanding Receipts"]}],
+            accts=[self._outstanding(200, "1014", [3])],
         )
         self.assertEqual(problems, [])
 
@@ -232,11 +245,58 @@ class TestVerifyNurseryPaymentRouting(unittest.TestCase):
         problems = self._run(
             providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
             lines=[{"id": 9, "name": "Stripe", "payment_account_id": [53, "Farm Outstanding"]}],
-            accts=[{"id": 53, "code": "1014", "company_ids": [1]}],
+            accts=[self._outstanding(53, "1014", [1])],
         )
         self.assertEqual(len(problems), 1)
         self.assertIn("payment-method line 9", problems[0])
         self.assertIn("not a company-3 account", problems[0])
+
+    def test_square_clearing_account_flagged_even_on_company_3(self):
+        # GOL-4368: account 105 "Square clearing" is on company 3 (so the old company-only
+        # check passed) but it is the SQR bank journal's default account -> NOT a valid
+        # outstanding account. The kind-aware check must flag it.
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [105, "Square clearing"]}],
+            accts=[self._outstanding(105, "101403", [3])],  # same code+kind, but a journal default
+            journals=[{"id": 78, "default_account_id": [105, "Square clearing"], "suspense_account_id": False}],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("payment-method line 9", problems[0])
+        self.assertIn("not an outstanding-receipts-type account", problems[0])
+
+    def test_non_current_asset_account_flagged(self):
+        # A company-3 account that is not a reconcilable current asset is flagged too.
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [301, "Some income"]}],
+            accts=[
+                {
+                    "id": 301,
+                    "name": "Some income",
+                    "code": "4000",
+                    "company_ids": [3],
+                    "account_type": "income",
+                    "reconcile": False,
+                }
+            ],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not an outstanding-receipts-type account", problems[0])
+
+    def test_non_outstanding_current_asset_flagged(self):
+        # GOL-4368 (review finding 1): a company-3 reconcilable current asset that is NOT
+        # an outstanding account by name (e.g. a prepaid) and is not a journal default
+        # must still be flagged — the validator must agree with resolve_outstanding_account,
+        # which only ever targets an "Outstanding ..." account.
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [410, "Prepaid expenses"]}],
+            accts=[self._outstanding(410, "1200", [3], name="Prepaid expenses")],
+            journals=[],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not an outstanding-receipts-type account", problems[0])
 
     def test_no_nursery_journals_is_a_problem(self):
         def fake_call(*a, **k):
@@ -764,16 +824,30 @@ class TestCompanyAccountPointers(unittest.TestCase):
 
 class TestPaymentMethodLineRepoint(unittest.TestCase):
     """repoint_payment_method_accounts: a nursery payment-method line whose
-    payment_account_id still resolves to a farm (company-1) account is rebound to the
-    company-3 twin of the same code, or cleared when no twin exists (GOL-4185/4247 item 1).
+    payment_account_id is not already a VALID company-3 outstanding account is rebound to
+    the company's Outstanding Receipts/Payments account, resolved by KIND + name, never by
+    code (GOL-4185/4247 item 1; GOL-4368 for the code-collision fix).
+
+    Scenario: the nursery owns a valid Outstanding Receipts account (607, code 101404).
+    Its SQR bank journal's default account 105 "Square clearing" happens to carry the
+    farm outstanding account's old code 101100. Line 9 (Stripe) is still on the farm
+    outstanding account (53, code 101100); a code-only lookup would have matched 105.
     """
 
     FARM = 1
     NURSERY = 3
     JOURNALS = {"STRP": 77, "INV": 70}
+    RECEIPTS_ID = 607
 
-    def _run(self):
+    def _run(self, lines=None, accounts=None, resolve_result=None, dry_run=False):
         seen = []
+        lines = self.LINES if lines is None else lines
+        accounts = self.ACCOUNTS if accounts is None else accounts
+        resolve_result = (
+            [{"id": self.RECEIPTS_ID, "name": "Nursery Outstanding Receipts", "code": "101404"}]
+            if resolve_result is None
+            else resolve_result
+        )
 
         def fake_call(models, uid, model, method, args, kwargs=None):
             seen.append((model, method, args, kwargs))
@@ -781,36 +855,88 @@ class TestPaymentMethodLineRepoint(unittest.TestCase):
                 # _farm_first_ctx resolves the farm company by name.
                 return [self.FARM] if args[0][0][2] == mod.COMPANY_NAMES["farm"] else []
             if model == "account.payment.method.line" and method == "search_read":
+                return lines
+            if model == "account.journal" and method == "search_read":
+                # SQR journal's default account 105 ("Square clearing") + a suspense acct.
                 return [
-                    # Stripe (Nursery): still on the farm Outstanding Receipts (acct 53).
-                    {"id": 9, "name": "Stripe (Nursery)", "payment_account_id": [53, "Farm Outstanding Receipts"]},
-                    # A line already on a company-3 account -> left alone.
-                    {"id": 5, "name": "Manual", "payment_account_id": [303, "Nursery Outstanding"]},
-                    # A farm account with no company-3 twin -> cleared to the default.
-                    {"id": 11, "name": "Orphan", "payment_account_id": [55, "Farm oddball"]},
-                    # No override set -> skipped before any account read.
-                    {"id": 13, "name": "Bare", "payment_account_id": False},
+                    {"id": 78, "default_account_id": [105, "Square clearing"], "suspense_account_id": [89, "Suspense"]},
                 ]
             if model == "account.account" and method == "read":
-                return [
-                    {"id": 53, "code": "101100", "company_ids": [self.FARM]},
-                    {"id": 303, "code": "101100", "company_ids": [self.NURSERY]},
-                    {"id": 55, "code": "109999", "company_ids": [self.FARM]},
-                ]
-            if model == "account.account" and method == "search":
-                # account_by_code: company-3 twin of code 101100 exists; 109999 does not.
-                code = args[0][0][2]
-                return [453] if code == "101100" else []
+                wanted = set(args[0])
+                return [a for a in accounts if a["id"] in wanted]
+            if model == "account.account" and method == "search_read":
+                # resolve_outstanding_account: the company's Outstanding Receipts account.
+                return resolve_result
+            if model == "account.payment.method" and method == "read":
+                return [{"id": args[0][0], "payment_type": "inbound"}]
             return None
 
         orig = mod.call
         mod.call = fake_call
         try:
-            args = mod.parse_args([])
+            args = mod.parse_args(["--dry-run"] if dry_run else [])
             mod.repoint_payment_method_accounts(object(), 1, args, self.NURSERY, self.JOURNALS)
         finally:
             mod.call = orig
         return seen
+
+    # Payment-method lines on the nursery journals.
+    LINES = [
+        # Stripe (Nursery): still on the FARM Outstanding Receipts (acct 53, code 101100).
+        {
+            "id": 9,
+            "name": "Stripe (Nursery)",
+            "payment_account_id": [53, "Farm Outstanding Receipts"],
+            "payment_method_id": [1, "Electronic"],
+        },
+        # Already on the valid company-3 Outstanding Receipts (607) -> left alone.
+        {
+            "id": 5,
+            "name": "Manual",
+            "payment_account_id": [607, "Nursery Outstanding Receipts"],
+            "payment_method_id": [2, "Manual"],
+        },
+        # Mispointed at the SQR journal's "Square clearing" (105) — company-3 but NOT an
+        # outstanding account -> must be repointed, NOT skipped.
+        {
+            "id": 8,
+            "name": "Stripe clearing-stuck",
+            "payment_account_id": [105, "Square clearing"],
+            "payment_method_id": [1, "Electronic"],
+        },
+        # No override set -> skipped before any account read.
+        {"id": 13, "name": "Bare", "payment_account_id": False},
+    ]
+
+    # account.account.read results for the accounts the lines point at.
+    ACCOUNTS = [
+        {
+            "id": 53,
+            "name": "Farm Outstanding Receipts",
+            "code": "101100",
+            "company_ids": [1],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
+        {
+            "id": 607,
+            "name": "Nursery Outstanding Receipts",
+            "code": "101404",
+            "company_ids": [3],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
+        # Square clearing: a reconcilable current asset on company 3, but it is a journal
+        # default account (id 105 returned by account.journal above) -> not a valid target.
+        {
+            "id": 105,
+            "name": "Square clearing",
+            "code": "101100",
+            "company_ids": [3],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
+    ]
 
     def _writes(self, seen):
         return [a for m, meth, a, kw in seen if m == "account.payment.method.line" and meth == "write"]
@@ -827,17 +953,77 @@ class TestPaymentMethodLineRepoint(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         self.assertEqual(reads[0]["context"]["allowed_company_ids"], [self.FARM, self.NURSERY])
 
-    def test_farm_line_rebinds_to_company3_twin(self):
+    def test_farm_line_rebinds_to_the_outstanding_account_by_kind(self):
         writes = self._writes(self._run())
-        self.assertIn([[9], {"payment_account_id": 453}], writes)
+        self.assertIn([[9], {"payment_account_id": self.RECEIPTS_ID}], writes)
 
-    def test_existing_company3_line_left_alone(self):
+    def test_code_collision_does_not_pick_square_clearing(self):
+        # GOL-4368: the farm account's code 101100 also belongs to "Square clearing"
+        # (105). The repoint must resolve 607 by kind+name and never write 105.
+        writes = self._writes(self._run())
+        self.assertTrue(all(w[1].get("payment_account_id") != 105 for w in writes))
+        # line 9 (farm acct) AND line 8 (mispointed at Square clearing) both land on 607.
+        self.assertIn([[9], {"payment_account_id": self.RECEIPTS_ID}], writes)
+        self.assertIn([[8], {"payment_account_id": self.RECEIPTS_ID}], writes)
+
+    def test_resolve_filters_out_journal_default_candidate(self):
+        # GOL-4368 (review finding 2): exercise resolve_outstanding_account's own
+        # anti-collision post-filter. The outstanding-account search returns BOTH the
+        # SQR journal-default account (105) and the real one (607); resolve must drop 105
+        # (it is a journal default) and pick 607 uniquely. If the post-filter regressed,
+        # resolve would see two candidates and fail loudly instead of writing 607.
+        writes = self._writes(
+            self._run(
+                resolve_result=[
+                    {"id": 105, "name": "Square clearing", "code": "101100"},
+                    {"id": 607, "name": "Nursery Outstanding Receipts", "code": "101404"},
+                ]
+            )
+        )
+        self.assertIn([[9], {"payment_account_id": self.RECEIPTS_ID}], writes)
+        self.assertTrue(all(w[1].get("payment_account_id") != 105 for w in writes))
+
+    def test_resolve_ambiguous_without_journal_default_fails_loud(self):
+        # Two real outstanding candidates, neither a journal default -> cannot resolve.
+        with self.assertRaises(SystemExit):
+            self._run(
+                resolve_result=[
+                    {"id": 606, "name": "Outstanding Receipts A", "code": "101404"},
+                    {"id": 607, "name": "Outstanding Receipts B", "code": "101405"},
+                ]
+            )
+
+    def test_square_clearing_line_is_not_skipped(self):
+        # A company-3 account that is a journal default/suspense account is NOT a valid
+        # outstanding account, so the line must be repointed rather than left alone.
+        writes = self._writes(self._run())
+        self.assertTrue(any(w[0] == [8] for w in writes))
+
+    def test_existing_valid_outstanding_line_left_alone(self):
+        # Line 5 already sits on 607 (asset_current, reconcile, not a journal default) ->
+        # a re-run on today's prod leaves it alone and creates nothing.
         writes = self._writes(self._run())
         self.assertTrue(all(w[0] != [5] for w in writes))
 
-    def test_no_twin_clears_the_override(self):
-        writes = self._writes(self._run())
-        self.assertIn([[11], {"payment_account_id": False}], writes)
+    def test_unresolvable_outstanding_fails_loud_on_real_run(self):
+        # GOL-4368: never fall back to a code. If the company has no unique outstanding
+        # account, the real run must fail loudly rather than guess.
+        with self.assertRaises(SystemExit):
+            self._run(resolve_result=[])
+
+    def test_ambiguous_outstanding_fails_loud_on_real_run(self):
+        with self.assertRaises(SystemExit):
+            self._run(
+                resolve_result=[
+                    {"id": 607, "name": "Nursery Outstanding Receipts", "code": "101404"},
+                    {"id": 608, "name": "Outstanding Receipts (dup)", "code": "101405"},
+                ]
+            )
+
+    def test_dry_run_writes_nothing_even_when_unresolvable(self):
+        # Dry-run surfaces the problem as a NOTE and does not exit or write.
+        writes = self._writes(self._run(resolve_result=[], dry_run=True))
+        self.assertEqual(writes, [])
 
     def test_write_is_scoped_to_the_nursery(self):
         # The operator's default session (ODOO_USER=josh@) runs under the farm company,
