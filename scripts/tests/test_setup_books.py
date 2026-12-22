@@ -204,9 +204,10 @@ class TestVerifyNurseryPaymentRouting(unittest.TestCase):
             mod.call = orig
 
     @staticmethod
-    def _outstanding(acct_id, code, company_ids):
+    def _outstanding(acct_id, code, company_ids, name="Outstanding Receipts"):
         return {
             "id": acct_id,
+            "name": name,
             "code": code,
             "company_ids": company_ids,
             "account_type": "asset_current",
@@ -269,7 +270,30 @@ class TestVerifyNurseryPaymentRouting(unittest.TestCase):
         problems = self._run(
             providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
             lines=[{"id": 9, "name": "Stripe", "payment_account_id": [301, "Some income"]}],
-            accts=[{"id": 301, "code": "4000", "company_ids": [3], "account_type": "income", "reconcile": False}],
+            accts=[
+                {
+                    "id": 301,
+                    "name": "Some income",
+                    "code": "4000",
+                    "company_ids": [3],
+                    "account_type": "income",
+                    "reconcile": False,
+                }
+            ],
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not an outstanding-receipts-type account", problems[0])
+
+    def test_non_outstanding_current_asset_flagged(self):
+        # GOL-4368 (review finding 1): a company-3 reconcilable current asset that is NOT
+        # an outstanding account by name (e.g. a prepaid) and is not a journal default
+        # must still be flagged — the validator must agree with resolve_outstanding_account,
+        # which only ever targets an "Outstanding ..." account.
+        problems = self._run(
+            providers=[{"id": 24, "name": "Stripe (Nursery)", "state": "enabled", "journal_id": [77, "STRP"]}],
+            lines=[{"id": 9, "name": "Stripe", "payment_account_id": [410, "Prepaid expenses"]}],
+            accts=[self._outstanding(410, "1200", [3], name="Prepaid expenses")],
+            journals=[],
         )
         self.assertEqual(len(problems), 1)
         self.assertIn("not an outstanding-receipts-type account", problems[0])
@@ -886,11 +910,32 @@ class TestPaymentMethodLineRepoint(unittest.TestCase):
 
     # account.account.read results for the accounts the lines point at.
     ACCOUNTS = [
-        {"id": 53, "code": "101100", "company_ids": [1], "account_type": "asset_current", "reconcile": True},
-        {"id": 607, "code": "101404", "company_ids": [3], "account_type": "asset_current", "reconcile": True},
-        # Square clearing: same code+kind as a real outstanding account, but it is a
-        # journal default account (id 105 returned by account.journal above).
-        {"id": 105, "code": "101100", "company_ids": [3], "account_type": "asset_current", "reconcile": True},
+        {
+            "id": 53,
+            "name": "Farm Outstanding Receipts",
+            "code": "101100",
+            "company_ids": [1],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
+        {
+            "id": 607,
+            "name": "Nursery Outstanding Receipts",
+            "code": "101404",
+            "company_ids": [3],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
+        # Square clearing: a reconcilable current asset on company 3, but it is a journal
+        # default account (id 105 returned by account.journal above) -> not a valid target.
+        {
+            "id": 105,
+            "name": "Square clearing",
+            "code": "101100",
+            "company_ids": [3],
+            "account_type": "asset_current",
+            "reconcile": True,
+        },
     ]
 
     def _writes(self, seen):
@@ -920,6 +965,33 @@ class TestPaymentMethodLineRepoint(unittest.TestCase):
         # line 9 (farm acct) AND line 8 (mispointed at Square clearing) both land on 607.
         self.assertIn([[9], {"payment_account_id": self.RECEIPTS_ID}], writes)
         self.assertIn([[8], {"payment_account_id": self.RECEIPTS_ID}], writes)
+
+    def test_resolve_filters_out_journal_default_candidate(self):
+        # GOL-4368 (review finding 2): exercise resolve_outstanding_account's own
+        # anti-collision post-filter. The outstanding-account search returns BOTH the
+        # SQR journal-default account (105) and the real one (607); resolve must drop 105
+        # (it is a journal default) and pick 607 uniquely. If the post-filter regressed,
+        # resolve would see two candidates and fail loudly instead of writing 607.
+        writes = self._writes(
+            self._run(
+                resolve_result=[
+                    {"id": 105, "name": "Square clearing", "code": "101100"},
+                    {"id": 607, "name": "Nursery Outstanding Receipts", "code": "101404"},
+                ]
+            )
+        )
+        self.assertIn([[9], {"payment_account_id": self.RECEIPTS_ID}], writes)
+        self.assertTrue(all(w[1].get("payment_account_id") != 105 for w in writes))
+
+    def test_resolve_ambiguous_without_journal_default_fails_loud(self):
+        # Two real outstanding candidates, neither a journal default -> cannot resolve.
+        with self.assertRaises(SystemExit):
+            self._run(
+                resolve_result=[
+                    {"id": 606, "name": "Outstanding Receipts A", "code": "101404"},
+                    {"id": 607, "name": "Outstanding Receipts B", "code": "101405"},
+                ]
+            )
 
     def test_square_clearing_line_is_not_skipped(self):
         # A company-3 account that is a journal default/suspense account is NOT a valid

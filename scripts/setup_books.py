@@ -667,15 +667,23 @@ def repoint_providers(models, uid, args, nursery_id, nursery_journals):
 def is_outstanding_account(acct: dict, journal_default_ids) -> bool:
     """True when ``acct`` can serve as a payment-method line's outstanding account.
 
-    An Outstanding Receipts/Payments account is a reconcilable current asset. A journal's
-    own default or suspense account (e.g. the SQR bank journal's "Square clearing") is
-    none of those for this purpose and must be rejected even when it shares a code with
-    the farm's old outstanding account — that is the GOL-4368 defect, where a code-only
-    lookup picked "Square clearing" because Odoo had just handed it code 101403.
+    An Outstanding Receipts/Payments account is a reconcilable current asset whose name
+    carries "Outstanding". A journal's own default or suspense account (e.g. the SQR bank
+    journal's "Square clearing") is not one, and must be rejected even when it shares a
+    code — that is the GOL-4368 defect, where a code-only lookup picked "Square clearing"
+    because Odoo had just handed it code 101403.
+
+    The name check keeps this predicate in lockstep with ``resolve_outstanding_account``
+    (which matches by name): without it the SKIP branch and the routing self-check would
+    bless a line sitting on *any* other reconcilable current asset (a prepaid, a deposit)
+    that ``resolve`` would never have chosen as the target. ``name`` is a plain stored
+    field, so it reads reliably under ``_farm_first_ctx`` even for a company-3-only
+    account, unlike ``code`` (which is computed at the root company and can read empty).
     """
     return (
         acct.get("account_type") == OUTSTANDING_ACCOUNT_TYPE
         and bool(acct.get("reconcile"))
+        and "outstanding" in (acct.get("name") or "").lower()
         and acct.get("id") not in (journal_default_ids or set())
     )
 
@@ -804,7 +812,7 @@ def repoint_payment_method_accounts(models, uid, args, company_id, nursery_journ
         uid,
         "account.account",
         "read",
-        [acct_ids, ["code", "company_ids", "account_type", "reconcile"]],
+        [acct_ids, ["name", "code", "company_ids", "account_type", "reconcile"]],
         {"context": _farm_first_ctx(models, uid, company_id)},
     )
     by_id = {a["id"]: a for a in accts or []}
@@ -910,7 +918,7 @@ def nursery_payment_routing_problems(models, uid, company_id, nursery_journals) 
             uid,
             "account.account",
             "read",
-            [acct_ids, ["code", "company_ids", "account_type", "reconcile"]],
+            [acct_ids, ["name", "code", "company_ids", "account_type", "reconcile"]],
             {"context": _farm_first_ctx(models, uid, company_id)},
         )
         by_id = {a["id"]: a for a in accts or []}
